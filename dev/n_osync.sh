@@ -978,11 +978,13 @@ function UnlockReplicas {
 ###### Sync core functions
 
 # Settings which define what files get listed. Contents of the pattern files are included since they can change too
+# The list format must be increased whenever treeList writes names in another way, or names that changed would be considered as deleted
 function _GetListSettings {
 	local patternsFile
 
 	__CheckArguments 0 $# "$@"	#__WITH_PARANOIA_DEBUG
 
+	echo "List format 2"
 	echo "$RSYNC_PATTERNS"
 	echo "$RSYNC_OPTIONAL_ARGS"
 	for patternsFile in "${RSYNC_PATTERNS_FILES[@]}"; do
@@ -1005,9 +1007,10 @@ function treeList {
 	# operation explanation
 	# (command || :) = Return code 0 regardless of command return code
 	# (grep -E \"^-|^d|^l\" || :) = Be sure line begins with '-' or 'd' or 'l' (rsync semantics for file, directory or symlink)
+	# (sed '/^l/s/ -> .*//' || :) = Only show output before ' -> ' for symlinks in order to remove their destinations
 	# (sed -r 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) = Remove everything before timestamps
-	# (awk 'BEGIN { FS=\" -> \" } ; { print \$1 }' || :) = Only show output before ' -> ' in order to remove symlink destinations
 	# (grep -v \"^\.$\" || :) = Removes line containing current directory sign '.'
+	# sort -u = A symlink with ' -> ' in its own name gets listed under a shortened name. Never list a name twice, or the deletion of the symlink would delete the file having that name
 
 	# Must be read before creating the list, so a change made meanwhile is seen on next run
 	listSettings="$(_GetListSettings)"
@@ -1016,9 +1019,9 @@ function treeList {
 	if [ "$REMOTE_OPERATION" == true ] && [ "$replicaType" == "${TARGET[$__type]}" ]; then
 		CheckConnectivity3rdPartyHosts
 		CheckConnectivityRemoteHost
-		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DEFAULT_ARGS $RSYNC_ATTR_ARGS $RSYNC_TYPE_ARGS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE -e \"$RSYNC_SSH_CMD\" --list-only $REMOTE_USER@$REMOTE_HOST:\"'$replicaPath'\" 2> \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP\" | (grep -E \"^-|^d|^l\" || :) | (sed $SED_REGEX_ARG 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) | (awk 'BEGIN { FS=\" -> \" } ; { print \$1 }' || :) | (grep -v \"^\.$\" || :) | sort > \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP\""
+		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DEFAULT_ARGS $RSYNC_ATTR_ARGS $RSYNC_TYPE_ARGS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE -e \"$RSYNC_SSH_CMD\" --list-only $REMOTE_USER@$REMOTE_HOST:\"'$replicaPath'\" 2> \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP\" | (grep -E \"^-|^d|^l\" || :) | (sed '/^l/s/ -> .*//' || :) | (sed $SED_REGEX_ARG 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) | (grep -v \"^\.$\" || :) | sort -u > \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP\""
 	else
-		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DEFAULT_ARGS $RSYNC_ATTR_ARGS $RSYNC_TYPE_ARGS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --list-only \"$replicaPath\" 2> \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP\" | (grep -E \"^-|^d|^l\" || :) | (sed $SED_REGEX_ARG 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) | (awk 'BEGIN { FS=\" -> \" } ; { print \$1 }' || :) | (grep -v \"^\.$\" || :) | sort > \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP\""
+		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DEFAULT_ARGS $RSYNC_ATTR_ARGS $RSYNC_TYPE_ARGS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --list-only \"$replicaPath\" 2> \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP\" | (grep -E \"^-|^d|^l\" || :) | (sed '/^l/s/ -> .*//' || :) | (sed $SED_REGEX_ARG 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) | (grep -v \"^\.$\" || :) | sort -u > \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP\""
 	fi
 	Logger "RSYNC_CMD: $rsyncCmd" "DEBUG"
 	eval "$rsyncCmd"
@@ -1162,13 +1165,13 @@ function deleteList {
 		## Same functionnality, comm is much faster than grep but is not available on every platform
 
 		## Let's add awk in order to filter results based on sub directories already deleted because parent directory is dleeted
-		## awk ' BEGIN {prev="^dummy/"} $0 !~ prev { print $0; prev="^"$0"/" }'
+		## awk 'prev == "" || index($0, prev) != 1 { print $0; prev=$0"/" }' (plain text comparison since names may contain regex characters)
 		## See https://stackoverflow.com/q/62652954/2635443
 		if type comm > /dev/null 2>&1 ; then
-			cmd="comm -23 \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}\" \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}\" | awk ' BEGIN {prev=\"^dummyfirstlinefileshouldnotexist1234/\"} \$0 !~ prev { print \$0; prev=\"^\"\$0\"/\" }' > \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}\""
+			cmd="comm -23 \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}\" \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}\" | awk 'prev == \"\" || index(\$0, prev) != 1 { print \$0; prev=\$0\"/\" }' > \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}\""
 		else
 			## The || : forces the command to have a good result
-			cmd="(grep -F -x -v -f \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}\" \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}\" || :) | awk ' BEGIN {prev=\"^dummyfirstlinefileshouldnotexist1234/\"} \$0 !~ prev { print \$0; prev=\"^\"\$0\"/\" }' > \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}\""
+			cmd="(grep -F -x -v -f \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}\" \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}\" || :) | awk 'prev == \"\" || index(\$0, prev) != 1 { print \$0; prev=\$0\"/\" }' > \"${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}\""
 		fi
 
 
@@ -1188,6 +1191,11 @@ function deleteList {
 			if [ $? -ne 0 ]; then
 				return 1
 			fi
+		fi
+
+		# rsync lists line breaks and other control characters as \#ooo (octal), so these names do not match any file
+		if grep '\\#[0-7][0-7][0-7]' "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.unsupported.$replicaType.$SCRIPT_PID.$TSTAMP" 2> /dev/null; then
+			Logger "Cannot propagate deletions of files with line breaks or control characters in their names. They will be restored on $replicaType replica:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.unsupported.$replicaType.$SCRIPT_PID.$TSTAMP")" "WARN"
 		fi
 
 		# Add delete failed file list to current delete list and then empty it
@@ -1214,6 +1222,31 @@ function deleteList {
 	fi
 
 	return $retval
+}
+
+# Creates a rsync exclude file from the deletion list of a replica. Deletion lists contain plain names, which must not be interpreted as patterns:
+# A leading slash matches that path only, and disables the special meaning of the first character(s) ('#', ';', '!', '+ ', '- ')
+# Wildcards are escaped. Backslashes must only be escaped when there are wildcards, since rsync takes them literally otherwise
+function _DeletedListToExcludeFile {
+	local replicaType="${1}" # replica type the deletion list belongs to: initiator, target
+	local excludeFile="${2}" # file to create
+
+	__CheckArguments 2 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	local deletedList="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
+	local retval
+
+	if [ ! -f "$deletedList" ]; then
+		> "$excludeFile"
+	else
+		LC_ALL=C sed -e '/[*?[]/s/[][\\*?]/\\&/g' -e 's|^|/|' "$deletedList" > "$excludeFile"
+	fi
+	retval=$?
+	if [ $retval -ne 0 ]; then
+		Logger "Cannot create exclusion file from deletion list [$deletedList]." "CRITICAL" $retval
+		return 1
+	fi
+	return 0
 }
 
 function _getFileCtimeMtimeLocal {
@@ -1447,6 +1480,7 @@ function syncAttrs {
 	local sourceDir
 	local destDir
 	local destReplica
+	local excludeFile="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.deleted-exclude"
 
 	if [ "$LOCAL_OS" == "BusyBox" ] || [ "$LOCAL_OS" == "Android" ] || [ "$REMOTE_OS" == "BusyBox" ] || [ "$REMOTE_OS" == "Android" ]; then
 		Logger "Skipping acl synchronization. Busybox does not have join command." "NOTICE"
@@ -1528,6 +1562,11 @@ function syncAttrs {
 		return 0
 	fi
 
+	_DeletedListToExcludeFile "${INITIATOR[$__type]}" "$excludeFile.initiator.$SCRIPT_PID.$TSTAMP" && _DeletedListToExcludeFile "${TARGET[$__type]}" "$excludeFile.target.$SCRIPT_PID.$TSTAMP"
+	if [ $? -ne 0 ]; then
+		return 1
+	fi
+
 	Logger "Updating file attributes on $destReplica." "NOTICE"
 
 	if [ "$REMOTE_OPERATION" == true ]; then
@@ -1536,12 +1575,12 @@ function syncAttrs {
 
 		# No rsync args (hence no -r) because files are selected with --from-file
 		if [ "$destReplica" == "${INITIATOR[$__type]}" ]; then
-			rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS -e \"$RSYNC_SSH_CMD\" --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__deletedListFile]}\" --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__deletedListFile]}\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" $REMOTE_USER@$REMOTE_HOST:\"'$sourceDir'\" \"$destDir\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
+			rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS -e \"$RSYNC_SSH_CMD\" --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"$excludeFile.initiator.$SCRIPT_PID.$TSTAMP\" --exclude-from=\"$excludeFile.target.$SCRIPT_PID.$TSTAMP\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" $REMOTE_USER@$REMOTE_HOST:\"'$sourceDir'\" \"$destDir\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
 		else
-			rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS -e \"$RSYNC_SSH_CMD\" --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__deletedListFile]}\" --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__deletedListFile]}\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" \"$sourceDir\" $REMOTE_USER@$REMOTE_HOST:\"'$destDir'\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
+			rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS -e \"$RSYNC_SSH_CMD\" --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"$excludeFile.initiator.$SCRIPT_PID.$TSTAMP\" --exclude-from=\"$excludeFile.target.$SCRIPT_PID.$TSTAMP\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" \"$sourceDir\" $REMOTE_USER@$REMOTE_HOST:\"'$destDir'\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
 		fi
 	else
-		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__deletedListFile]}\" --exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__deletedListFile]}\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" \"$sourceDir\" \"$destDir\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
+		rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" $RSYNC_DRY_ARG $RSYNC_ATTR_ARGS $SYNC_OPTS --exclude \"$OSYNC_DIR\" $RSYNC_FULL_PATTERNS $RSYNC_PARTIAL_EXCLUDE --exclude-from=\"$excludeFile.initiator.$SCRIPT_PID.$TSTAMP\" --exclude-from=\"$excludeFile.target.$SCRIPT_PID.$TSTAMP\" --files-from=\"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}-ctime_files.$SCRIPT_PID.$TSTAMP\" \"$sourceDir\" \"$destDir\" >> \"$RUN_DIR/$PROGRAM.attr-update.$destReplica.$SCRIPT_PID.$TSTAMP\" 2>&1"
 
 	fi
 
@@ -1582,6 +1621,7 @@ function syncUpdate {
 	local deleteArgs
 	local exclude_list_initiator
 	local exclude_list_target
+	local excludeFile="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$destinationReplica.deleted-exclude"
 
 	Logger "Updating $destinationReplica replica." "NOTICE"
 	if [ "$sourceReplica" == "${INITIATOR[$__type]}" ]; then
@@ -1598,12 +1638,13 @@ function syncUpdate {
 		deleteArgs="--delete-after"
 	fi
 
-	if [ -f "${INITIATOR[$__stateDirAbsolute]}/$sourceReplica${INITIATOR[$__deletedListFile]}" ]; then
-		exclude_list_initiator="--exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/$sourceReplica${INITIATOR[$__deletedListFile]}\""
+	# Both replicas may be updated at the same time, hence the destination in the filenames
+	_DeletedListToExcludeFile "$sourceReplica" "$excludeFile.$sourceReplica.$SCRIPT_PID.$TSTAMP" && _DeletedListToExcludeFile "$destinationReplica" "$excludeFile.$destinationReplica.$SCRIPT_PID.$TSTAMP"
+	if [ $? -ne 0 ]; then
+		return 1
 	fi
-	if [ -f "${INITIATOR[$__stateDirAbsolute]}/$destinationReplica${INITIATOR[$__deletedListFile]}" ]; then
-		exclude_list_target="--exclude-from=\"${INITIATOR[$__stateDirAbsolute]}/$destinationReplica${INITIATOR[$__deletedListFile]}\""
-	fi
+	exclude_list_initiator="--exclude-from=\"$excludeFile.$sourceReplica.$SCRIPT_PID.$TSTAMP\""
+	exclude_list_target="--exclude-from=\"$excludeFile.$destinationReplica.$SCRIPT_PID.$TSTAMP\""
 
 	if [ "$REMOTE_OPERATION" == true ]; then
 		CheckConnectivity3rdPartyHosts
@@ -1666,7 +1707,7 @@ function _deleteLocal {
 		fi
 	fi
 
-	while read -r files; do
+	while IFS='' read -r files; do
 		## On every run, check wheter the next item is already deleted because it is included in a directory already deleted
 		if [[ "$files" != "$previousFile/"* ]] && [ "$files" != "" ]; then
 			if [ "$SOFT_DELETE" != false ]; then
@@ -1681,7 +1722,11 @@ function _deleteLocal {
 
 					if [ -e "$replicaDir$files" ] || [ -L "$replicaDir$files" ]; then
 						# In order to keep full path on soft deletion, create parent directories before move
-						parentdir="$(dirname "$files")"
+						if [[ "$files" == */* ]]; then
+							parentdir="${files%/*}"
+						else
+							parentdir="."
+						fi
 						retval=0
 						if [ "$parentdir" != "." ]; then
 							mkdir -p "$replicaDir$deletionDir/$parentdir"
@@ -1695,9 +1740,9 @@ function _deleteLocal {
 						if [ $retval -ne 0 ]; then
 							Logger "Cannot move [$replicaDir$files] to deletion directory [$replicaDir$deletionDir] on $replicaType." "ERROR" $retval
 							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP"
-							echo "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
+							printf '%s\n' "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
 						else
-							echo "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
+							printf '%s\n' "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
 						fi
 					fi
 				fi
@@ -1710,9 +1755,9 @@ function _deleteLocal {
 						if [ $retval -ne 0 ]; then
 							Logger "Cannot delete [$replicaDir$files] on $replicaType." "ERROR" $retval
 							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP"
-							echo "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
+							printf '%s\n' "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
 						else
-							echo "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
+							printf '%s\n' "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
 						fi
 					fi
 				fi
@@ -1805,7 +1850,7 @@ function _deleteRemoteSub {
 		fi
 	fi
 
-	while read -r files; do
+	while IFS='' read -r files; do
 		## On every run, check wheter the next item is already deleted because it is included in a directory already deleted
 		if [[ "$files" != "$previousFile/"* ]] && [ "$files" != "" ]; then
 
@@ -1821,7 +1866,11 @@ function _deleteRemoteSub {
 
 					if [ -e "$REPLICA_DIR$files" ] || [ -L "$REPLICA_DIR$files" ]; then
 						# In order to keep full path on soft deletion, create parent directories before move
-						parentdir="$(dirname "$files")"
+						if [[ "$files" == */* ]]; then
+							parentdir="${files%/*}"
+						else
+							parentdir="."
+						fi
 						retval=0
 						if [ "$parentdir" != "." ]; then
 							RemoteLogger "Moving deleted file [$REPLICA_DIR$files] to [$REPLICA_DIR$DELETION_DIR/$parentdir] on $REPLICA_TYPE." "VERBOSE"
@@ -1837,9 +1886,9 @@ function _deleteRemoteSub {
 							RemoteLogger "Cannot move [$REPLICA_DIR$files] to deletion directory [$REPLICA_DIR$DELETION_DIR] on $REPLICA_TYPE." "ERROR" $retval
 							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP"
 							# Using $files instead of $REPLICA_DIR$files here so the list is ready for next run
-							echo "$files" >> "$FAILED_DELETE_LIST"
+							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST"
 						else
-							echo "$files" >> "$SUCCESS_DELETE_LIST"
+							printf '%s\n' "$files" >> "$SUCCESS_DELETE_LIST"
 						fi
 					fi
 				fi
@@ -1852,9 +1901,9 @@ function _deleteRemoteSub {
 						if [ $retval -ne 0 ]; then
 							RemoteLogger "Cannot delete [$REPLICA_DIR$files] on $REPLICA_TYPE." "ERROR" $retval
 							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP"
-							echo "$files" >> "$FAILED_DELETE_LIST"
+							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST"
 						else
-							echo "$files" >> "$SUCCESS_DELETE_LIST"
+							printf '%s\n' "$files" >> "$SUCCESS_DELETE_LIST"
 						fi
 					fi
 				fi
@@ -2777,7 +2826,7 @@ function _SummaryFromDeleteFile {
 	__CheckArguments 3 $# "$@"	#__WITH_PARANOIA_DEBUG
 
 	if [ -f "$summaryFile" ]; then
-		while read -r file; do
+		while IFS='' read -r file; do
 			Logger "DELETE $direction $replicaPath$file" "ALWAYS"
 			if [ "$direction" == ">>" ]; then
 				TARGET_DELETES_COUNT=$((TARGET_DELETES_COUNT+1))

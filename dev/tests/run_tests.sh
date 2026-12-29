@@ -1118,6 +1118,75 @@ function test_LateExclusions () {
 	SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" "*.php"
 }
 
+function test_UnsafeFileNames () {
+	local dir
+	local file
+	local count
+	local files
+	local kept
+
+	# Names must neither be interpreted as patterns nor get altered. Every name has a similar one that must be kept
+	files=("a " " a" "a -> b" "x[1]" "y*z" "q?" "#h" ";s" "!" "+ p" "- m" "b\\c" "w\\*" "-n" "a.c" "aXc/f" "f" "p(q/1" "p(q/2" "d \$(id)/\`x\`" "é'\"")
+	kept=("a" "x1" "yz" "yyz" "qq" "h" "s" "p" "m" "bc" "w" "wx" "n" "sub/f" "keep")
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		for file in "${files[@]}" "${kept[@]}"; do
+			mkdir -p "$(dirname -- "$INITIATOR_DIR/$file")"
+			echo "content" > "$INITIATOR_DIR/$file"
+		done
+		echo "excluded" > "$INITIATOR_DIR/excluded.php"
+
+		RSYNC_EXCLUDE_PATTERN="*.php" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+
+		# Delete one file out of two on each replica, folder p(q completely on initiator
+		count=0
+		for file in "${files[@]}"; do
+			count=$((count+1))
+			if [ $((count%2)) -eq 0 ] || [ "$file" == "p(q/1" ]; then
+				rm -f "$INITIATOR_DIR/$file"
+			else
+				rm -f "$TARGET_DIR/$file"
+			fi
+		done
+		rm -rf "$INITIATOR_DIR/p(q" "$INITIATOR_DIR/aXc" "$TARGET_DIR/d \$(id)"
+		# Must be updated although another file named f gets deleted
+		sleep 1
+		echo "updated" > "$INITIATOR_DIR/sub/f"
+
+		RSYNC_EXCLUDE_PATTERN="*.php" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Deletion run with parameters [$i]." "0" $?
+		assertEquals "File [sub/f] must be updated" "updated" "$(cat "$TARGET_DIR/sub/f")"
+
+		RSYNC_EXCLUDE_PATTERN="*.php" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Third run with parameters [$i]." "0" $?
+
+		for dir in "$INITIATOR_DIR" "$TARGET_DIR"; do
+			for file in "${files[@]}"; do
+				[ ! -e "$dir/$file" ]
+				assertEquals "File [$dir/$file] must be deleted" "0" $?
+			done
+			for file in "${kept[@]}"; do
+				[ -f "$dir/$file" ]
+				assertEquals "File [$dir/$file] must be kept" "0" $?
+			done
+		done
+		[ ! -e "$TARGET_DIR/excluded.php" ]
+		assertEquals "Excluded file must not be synchronized" "0" $?
+
+		# Line breaks are not supported, the user must be told
+		file="line"$'\n'"break"
+		echo "content" > "$INITIATOR_DIR/$file"
+		RSYNC_EXCLUDE_PATTERN="*.php" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Run with line break in name with parameters [$i]." "0" $?
+		rm -f "$INITIATOR_DIR/$file"
+		RSYNC_EXCLUDE_PATTERN="*.php" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Deletion of file with line break must be reported as warning with parameters [$i]." "2" $?
+	done
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 

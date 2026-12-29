@@ -2,6 +2,9 @@
 
 ### Current master
 
+-   Fix deletions of files with special names (leading or trailing spaces, wildcards, brackets, parentheses, " -> ", or beginning with # ; ! + -), which could delete or restore the wrong file, disable all exclusions or block the sync
+    - Updates of a file are no longer delayed when another file with the same name gets deleted elsewhere
+    - Deletions of files with line breaks or control characters in their names cannot be propagated, and are now reported as warning
 -   Keep files that get excluded after having been synchronized, instead of deleting them from both replicas
     - When inclusion / exclusion settings change (including the contents of pattern files), osync checks that files considered as deleted do not exist anymore. This also happens on the first run after an upgrade
 -   Fix warnings and errors from subprocesses that were neither reflected in the exit code nor sent by mail (regression in v1.3), and also report those of the remote side
