@@ -63,6 +63,7 @@ function __PREPROCESSOR_Constants {
 	'#### CleanUp SUBSET ####'
 	'#### GenericTrapQuit SUBSET ####'
 	'#### FileMove SUBSET ####'
+	'#### ListMissingFiles SUBSET ####'
 	)
 }
 

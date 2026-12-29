@@ -977,6 +977,19 @@ function UnlockReplicas {
 
 ###### Sync core functions
 
+# Settings which define what files get listed. Contents of the pattern files are included since they can change too
+function _GetListSettings {
+	local patternsFile
+
+	__CheckArguments 0 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	echo "$RSYNC_PATTERNS"
+	echo "$RSYNC_OPTIONAL_ARGS"
+	for patternsFile in "${RSYNC_PATTERNS_FILES[@]}"; do
+		cat "$patternsFile"
+	done
+}
+
 function treeList {
 	local replicaPath="${1}" # path to the replica for which a tree needs to be constructed
 	local replicaType="${2}" # replica type: initiator, target
@@ -987,6 +1000,7 @@ function treeList {
 
 	local retval
 	local rsyncCmd
+	local listSettings
 
 	# operation explanation
 	# (command || :) = Return code 0 regardless of command return code
@@ -994,6 +1008,9 @@ function treeList {
 	# (sed -r 's/^.{10} +[0-9,]+ [0-9/]{10} [0-9:]{8} //' || :) = Remove everything before timestamps
 	# (awk 'BEGIN { FS=\" -> \" } ; { print \$1 }' || :) = Only show output before ' -> ' in order to remove symlink destinations
 	# (grep -v \"^\.$\" || :) = Removes line containing current directory sign '.'
+
+	# Must be read before creating the list, so a change made meanwhile is seen on next run
+	listSettings="$(_GetListSettings)"
 
 	Logger "Creating $replicaType replica file list [$replicaPath]." "NOTICE"
 	if [ "$REMOTE_OPERATION" == true ] && [ "$replicaType" == "${TARGET[$__type]}" ]; then
@@ -1008,6 +1025,8 @@ function treeList {
 	retval=$?
 
 	if [ -f "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
+		# The settings file must never describe another list, no settings file means unknown settings
+		rm -f "$treeFilename.settings"
 		# Cannot use standard mv function because of some Apple BS... see #175
 		FileMove "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" "$treeFilename"
 		if [ $? -ne 0 ]; then
@@ -1015,13 +1034,14 @@ function treeList {
 			# Never go on with the list of a former run
 			return 1
 		fi
+		echo "$listSettings" > "$treeFilename.settings"
 	fi
 
 	## Retval 24 = some files vanished while creating list
 	if ([ $retval -eq 0 ] || [ $retval -eq 24 ]) then
 		return $?
 	elif [ $retval -eq 23 ] && [ "$allowIncomplete" != true ]; then
-		Logger "Some files could not be listed in $replicaType replica [$replicaPath]. Stopping here, since they would be considered as deleted. Fix the following items (unreadable files or directories, failing symlinks). If you exclude them instead, run $PROGRAM once with --initialize after adding the exclusion, or they will be deleted from both replicas:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP")" "CRITICAL" $retval
+		Logger "Some files could not be listed in $replicaType replica [$replicaPath]. Stopping here, since they would be considered as deleted. Fix the following items (unreadable files or directories, failing symlinks). You may also exclude them:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP")" "CRITICAL" $retval
 		return $retval
 	elif [ $retval -eq 23 ]; then
 		Logger "Some files could not be listed in $replicaType replica [$replicaPath]. Check for failing symlinks." "ERROR" $retval
@@ -1035,6 +1055,82 @@ function treeList {
 	fi
 }
 
+# Keeps only the entries of a deletion list that do not exist anymore on the replica, since files that got excluded after having been synchronized also vanish from the file lists
+function _RemoveExistingFromDeletedList {
+	local replicaPath="${1}" # path to the replica the deletion list was made for
+	local replicaType="${2}" # replica type: initiator, target
+	local deletedList="${3}" # deletion list to filter
+
+	__CheckArguments 3 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	local retval
+	local cmd
+	local missingList="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP"
+	local errorFile="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP"
+	local keptCount
+
+	if [ ! -s "$deletedList" ]; then
+		return 0
+	fi
+
+	Logger "Inclusion / exclusion settings changed since last run. Checking that files considered as deleted do not exist anymore on $replicaType replica." "NOTICE"
+
+	if [ "$REMOTE_OPERATION" == true ] && [ "$replicaType" == "${TARGET[$__type]}" ]; then
+		CheckConnectivity3rdPartyHosts
+		CheckConnectivityRemoteHost
+
+		cmd='cat "'$deletedList'" | '$SSH_CMD' "env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN cat > \"./$PROGRAM._RemoveExistingFromDeletedList.Sent.$replicaType.$SCRIPT_PID.$TSTAMP\"" 2> "'$errorFile'"'
+		Logger "Launching command [$cmd]." "DEBUG"
+		eval "$cmd"
+		retval=$?
+		if [ $retval -eq 0 ]; then
+$SSH_CMD env _REMOTE_TOKEN="$_REMOTE_TOKEN" \
+env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'$_LOGGER_SILENT'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
+env _REMOTE_EXECUTION="true" env PROGRAM="'$PROGRAM'" env SCRIPT_PID="'$SCRIPT_PID'" env TSTAMP="'$TSTAMP'" \
+env replicaPath="'$replicaPath'" env replicaType="'$replicaType'" env OSYNC_DIR="'$OSYNC_DIR'" \
+env LC_ALL=C $COMMAND_SUDO' bash -s' << 'ENDSSH' > "$missingList" 2> "$errorFile"
+_REMOTE_TOKEN="(o_0)"
+include #### RUN_DIR SUBSET ####
+include #### DEBUG SUBSET ####
+include #### TrapError SUBSET ####
+include #### RemoteLogger SUBSET ####
+include #### CleanUp SUBSET ####
+include #### ListMissingFiles SUBSET ####
+
+	ListMissingFiles "$replicaPath" "$OSYNC_DIR" "./$PROGRAM._RemoveExistingFromDeletedList.Sent.$replicaType.$SCRIPT_PID.$TSTAMP"
+	retval=$?
+	rm -f "./$PROGRAM._RemoveExistingFromDeletedList.Sent.$replicaType.$SCRIPT_PID.$TSTAMP"
+	CleanUp
+	exit $retval
+ENDSSH
+			retval=$?
+		fi
+	else
+		ListMissingFiles "$replicaPath" "$OSYNC_DIR" "$deletedList" > "$missingList" 2> "$errorFile"
+		retval=$?
+	fi
+
+	if [ $retval -ne 0 ]; then
+		Logger "Cannot check files considered as deleted on $replicaType replica [$replicaPath]. Stopping here, since excluded files would be deleted." "CRITICAL" $retval
+		if [ -s "$errorFile" ]; then
+			Logger "Truncated output:\n$(head -c16384 "$errorFile")" "WARN"
+		fi
+		return 1
+	fi
+
+	keptCount=$(($(wc -l < "$deletedList")-$(wc -l < "$missingList")))
+	if [ $keptCount -ne 0 ]; then
+		Logger "Keeping [$keptCount] files or directories on $replicaType replica which are now excluded from synchronization." "NOTICE"
+	fi
+
+	FileMove "$missingList" "$deletedList"
+	if [ $? -ne 0 ]; then
+		Logger "Cannot update deletion list [$deletedList] of $replicaType replica." "CRITICAL"
+		return 1
+	fi
+	return 0
+}
+
 # deleteList(replicaType): Creates a list of files vanished from last run on replica $1 (initiator/target)
 function deleteList {
 	local replicaType="${1}" # replica type: initiator, target
@@ -1046,11 +1142,16 @@ function deleteList {
 	local cmd
 
 	local failedDeletionListFromReplica
+	local replicaPath
+	local afterSettings="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}.settings"
+	local currentSettings="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}.settings"
 
 	if [ "$replicaType" == "${INITIATOR[$__type]}" ]; then
 		failedDeletionListFromReplica="${TARGET[$__type]}"
+		replicaPath="${INITIATOR[$__replicaDir]}"
 	elif [ "$replicaType" == "${TARGET[$__type]}" ]; then
 		failedDeletionListFromReplica="${INITIATOR[$__type]}"
+		replicaPath="${TARGET[$__replicaDir]}"
 	else
 		Logger "Bogus replicaType in [${FUNCNAME[0]}]." "CRITICAL"
 		exit 1
@@ -1079,6 +1180,14 @@ function deleteList {
 			Logger "Could not prepare $replicaType deletion list." "CRITICAL" $retval
 			_LOGGER_SILENT=true Logger "Command was [$cmd]." "WARN"
 			return $retval
+		fi
+
+		# Lists made with different (or unknown) settings cannot be compared without checking
+		if [ ! -f "$afterSettings" ] || [ ! -f "$currentSettings" ] || [ "$(cat "$afterSettings")" != "$(cat "$currentSettings")" ]; then
+			_RemoveExistingFromDeletedList "$replicaPath" "$replicaType" "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
+			if [ $? -ne 0 ]; then
+				return 1
+			fi
 		fi
 
 		# Add delete failed file list to current delete list and then empty it

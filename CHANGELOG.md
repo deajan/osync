@@ -2,6 +2,8 @@
 
 ### Current master
 
+-   Keep files that get excluded after having been synchronized, instead of deleting them from both replicas
+    - When inclusion / exclusion settings change (including the contents of pattern files), osync checks that files considered as deleted do not exist anymore. This also happens on the first run after an upgrade
 -   Fix warnings and errors from subprocesses that were neither reflected in the exit code nor sent by mail (regression in v1.3), and also report those of the remote side
     - Runs with warnings, like low disk space, now exit with code 2, send an alert mail, and only execute the commands to run after sync when RUN_AFTER_CMD_ON_ERROR=true
 -   Stop when some files cannot be listed (unreadable directory, broken symlink with COPY_SYMLINKS=true), instead of considering them as deleted

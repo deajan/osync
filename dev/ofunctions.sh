@@ -2031,6 +2031,7 @@ function RsyncPatternsFromAdd {
 
 	if [ -e "$patternFrom" ]; then
 		RSYNC_PATTERNS="$RSYNC_PATTERNS --$patternType-from=\"$patternFrom\""
+		RSYNC_PATTERNS_FILES+=("$patternFrom")
 	fi
 }
 
@@ -2535,6 +2536,42 @@ function FileMove () {
 	fi
 }
 #### FileMove SUBSET END ####
+
+#### ListMissingFiles SUBSET ####
+# Outputs all entries of a file list that do not exist in a replica. Fails if the replica itself is missing (no working directory)
+function ListMissingFiles {
+	local replicaPath="${1}"	# Path with ending slash
+	local workDir="${2}"		# Working directory which must exist in replica
+	local fileList="${3}"		# One path per line, relative to replicaPath
+
+	local file
+	local parent
+
+	if [ ! -d "$replicaPath$workDir" ] || [ ! -r "$fileList" ]; then
+		echo "Missing [$replicaPath$workDir] or [$fileList]." >&2
+		return 1
+	fi
+
+	while IFS='' read -r file; do
+		if [ -e "$replicaPath$file" ] || [ -L "$replicaPath$file" ]; then
+			continue
+		fi
+		# Files in a directory we may not enter look like missing ones. Check the closest existing parent directory
+		parent="$file"
+		while [[ "$parent" == */* ]]; do
+			parent="${parent%/*}"
+			if [ -d "$replicaPath$parent" ]; then
+				if [ ! -x "$replicaPath$parent" ]; then
+					continue 2
+				fi
+				break
+			fi
+		done
+		printf '%s\n' "$file"
+	done < "$fileList"
+	return 0
+}
+#### ListMissingFiles SUBSET END ####
 
 #### InotifyWaitPoller SUBSET ####
 

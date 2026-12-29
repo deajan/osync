@@ -1071,6 +1071,53 @@ function test_Alerts () {
 	fi
 }
 
+function test_LateExclusions () {
+	local dir
+	local file
+	local run
+
+	# Files that get excluded after having been synchronized must be kept, whereas real deletions must still be propagated
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "RSYNC_EXCLUDE_PATTERN" ""
+		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" ""
+
+		mkdir -p "$INITIATOR_DIR/late dir/sub"
+		for file in "late.tmp" "late dir/sub/file" "deletedOnInitiator" "deletedOnTarget" "keep"; do
+			echo "content" > "$INITIATOR_DIR/$file"
+		done
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+
+		SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "RSYNC_EXCLUDE_PATTERN" "*.tmp;late dir"
+		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" "*.tmp;late dir"
+		rm -f "$INITIATOR_DIR/deletedOnInitiator" "$TARGET_DIR/deletedOnTarget"
+
+		# The second run must not consider the files as deleted either
+		for run in 1 2; do
+			RSYNC_EXCLUDE_PATTERN="*.tmp;late dir" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run [$run] with new exclusions with parameters [$i]." "0" $?
+
+			for dir in "$INITIATOR_DIR" "$TARGET_DIR"; do
+				for file in "late.tmp" "late dir/sub/file" "keep"; do
+					[ -f "$dir/$file" ]
+					assertEquals "File [$dir/$file] must be kept on run [$run]" "0" $?
+				done
+				for file in "deletedOnInitiator" "deletedOnTarget"; do
+					[ ! -e "$dir/$file" ]
+					assertEquals "File [$dir/$file] must be deleted on run [$run]" "0" $?
+				done
+			done
+		done
+	done
+
+	SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "RSYNC_EXCLUDE_PATTERN" "*.php"
+	SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" "*.php"
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 
