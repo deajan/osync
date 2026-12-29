@@ -717,6 +717,74 @@ function test_deletion_failure () {
 	done
 }
 
+function test_DeletionRetry () {
+	local dir
+	local file
+	local run
+
+	# Failed deletions must neither block the sync nor be forgotten
+	# Tests may run as root, which can delete everything. Soft deletions to /proc fail even for root
+	if [ ! -d /proc/1 ]; then
+		echo "Skipping deletion retry test without /proc."
+		return 0
+	fi
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir -p "$INITIATOR_DIR/dir one" "$INITIATOR_DIR/dir two"
+		for file in "dir one/undeletable" "dir one/recreated" "dir two/undeletable" "zz1" "zz2" "keep"; do
+			echo "content" > "$INITIATOR_DIR/$file"
+		done
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+
+		mkdir -p "$TARGET_DIR/$OSYNC_DELETE_DIR" "$INITIATOR_DIR/$OSYNC_DELETE_DIR"
+		ln -s /proc/1 "$TARGET_DIR/$OSYNC_DELETE_DIR/dir one"
+		ln -s /proc/1 "$INITIATOR_DIR/$OSYNC_DELETE_DIR/dir two"
+
+		# The last deletion on each replica succeeds
+		rm -f "$INITIATOR_DIR/dir one/undeletable" "$INITIATOR_DIR/dir one/recreated" "$INITIATOR_DIR/zz1"
+		rm -f "$TARGET_DIR/dir two/undeletable" "$TARGET_DIR/zz2"
+
+		for run in 1 2 3; do
+			echo "new" > "$INITIATOR_DIR/newOnInitiator$run"
+			echo "new" > "$TARGET_DIR/newOnTarget$run"
+			if [ $run -eq 2 ]; then
+				# Files created again must be synchronized at once instead of being deleted
+				echo "recreated" > "$INITIATOR_DIR/dir one/recreated"
+			fi
+
+			REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run [$run] with failing deletions with parameters [$i]." "1" $?
+
+			[ -f "$TARGET_DIR/newOnInitiator$run" ] && [ -f "$INITIATOR_DIR/newOnTarget$run" ]
+			assertEquals "New files must be synchronized on run [$run] despite failing deletions" "0" $?
+			[ ! -e "$INITIATOR_DIR/dir one/undeletable" ] && [ ! -e "$TARGET_DIR/dir two/undeletable" ]
+			assertEquals "Deleted files must not come back on run [$run]" "0" $?
+			[ -f "$TARGET_DIR/dir one/undeletable" ] && [ -f "$INITIATOR_DIR/dir two/undeletable" ]
+			assertEquals "Deletions should have failed on run [$run]" "0" $?
+			[ ! -e "$TARGET_DIR/zz1" ] && [ ! -e "$INITIATOR_DIR/zz2" ]
+			assertEquals "Other files must be deleted on run [$run]" "0" $?
+			if [ $run -ge 2 ]; then
+				assertEquals "File [recreated] must be synchronized on run [$run]" "recreated" "$(cat "$TARGET_DIR/dir one/recreated")"
+			fi
+		done
+
+		rm -f "$TARGET_DIR/$OSYNC_DELETE_DIR/dir one" "$INITIATOR_DIR/$OSYNC_DELETE_DIR/dir two"
+		for run in 4 5; do
+			REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run [$run] with working deletions with parameters [$i]." "0" $?
+			for dir in "$INITIATOR_DIR" "$TARGET_DIR"; do
+				[ ! -e "$dir/dir one/undeletable" ] && [ ! -e "$dir/dir two/undeletable" ]
+				assertEquals "Files must finally be deleted in [$dir] on run [$run]" "0" $?
+				assertEquals "File [recreated] must be kept in [$dir]" "recreated" "$(cat "$dir/dir one/recreated")"
+			done
+		done
+	done
+}
+
 function test_skip_deletion () {
 	local modes
 

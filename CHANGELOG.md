@@ -2,6 +2,10 @@
 
 ### Current master
 
+-   Fix failed deletions on remote targets, which were never tried again and made the file come back
+    - A failed deletion does not stop the sync anymore. It is reported as error (exit code 1) and tried again on every run, unless the file is created again
+-   Fix broken symlinks not being deleted on remote targets with SOFT_DELETE=false
+-   Fix --summary not showing deletions on remote targets
 -   Fix deletions of files with special names (leading or trailing spaces, wildcards, brackets, parentheses, " -> ", or beginning with # ; ! + -), which could delete or restore the wrong file, disable all exclusions or block the sync
     - Updates of a file are no longer delayed when another file with the same name gets deleted elsewhere
     - Deletions of files with line breaks or control characters in their names cannot be propagated, and are now reported as warning

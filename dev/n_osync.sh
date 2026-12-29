@@ -578,6 +578,8 @@ function CheckReplicas {
 	fi
 
 	if [ "$INITIALIZE" == true ] && [ "$_DRYRUN" != true ]; then
+		# Deletions that failed earlier must not be tried again either, since the current state of the replicas is accepted
+		rm -f "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__failedDeletedListFile]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__failedDeletedListFile]}"
 		# Both lists will be created again. Remove them first, so an interrupted initialization can never be followed by a run that compares an emptied replica with its old list
 		rm -f "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFileNoSuffix]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFileNoSuffix]}"
 		if [ $? -ne 0 ]; then
@@ -1058,7 +1060,7 @@ function treeList {
 	fi
 }
 
-# Keeps only the entries of a deletion list that do not exist anymore on the replica, since files that got excluded after having been synchronized also vanish from the file lists
+# Keeps only the entries of a deletion list that do not exist anymore on the replica. Used for files that got excluded after having been synchronized (they also vanish from the file lists), and for files created again after a failed deletion
 function _RemoveExistingFromDeletedList {
 	local replicaPath="${1}" # path to the replica the deletion list was made for
 	local replicaType="${2}" # replica type: initiator, target
@@ -1075,8 +1077,6 @@ function _RemoveExistingFromDeletedList {
 	if [ ! -s "$deletedList" ]; then
 		return 0
 	fi
-
-	Logger "Inclusion / exclusion settings changed since last run. Checking that files considered as deleted do not exist anymore on $replicaType replica." "NOTICE"
 
 	if [ "$REMOTE_OPERATION" == true ] && [ "$replicaType" == "${TARGET[$__type]}" ]; then
 		CheckConnectivity3rdPartyHosts
@@ -1114,7 +1114,7 @@ ENDSSH
 	fi
 
 	if [ $retval -ne 0 ]; then
-		Logger "Cannot check files considered as deleted on $replicaType replica [$replicaPath]. Stopping here, since excluded files would be deleted." "CRITICAL" $retval
+		Logger "Cannot check files considered as deleted on $replicaType replica [$replicaPath]. Stopping here, since existing files would be deleted." "CRITICAL" $retval
 		if [ -s "$errorFile" ]; then
 			Logger "Truncated output:\n$(head -c16384 "$errorFile")" "WARN"
 		fi
@@ -1123,7 +1123,7 @@ ENDSSH
 
 	keptCount=$(($(wc -l < "$deletedList")-$(wc -l < "$missingList")))
 	if [ $keptCount -ne 0 ]; then
-		Logger "Keeping [$keptCount] files or directories on $replicaType replica which are now excluded from synchronization." "NOTICE"
+		Logger "Not deleting [$keptCount] files or directories, since they still exist on $replicaType replica." "NOTICE"
 	fi
 
 	FileMove "$missingList" "$deletedList"
@@ -1141,10 +1141,11 @@ function deleteList {
 	__CheckArguments 1 $# "$@"	#__WITH_PARANOIA_DEBUG
 
 	local retval
-	local subretval
 	local cmd
 
 	local failedDeletionListFromReplica
+	local failedList
+	local retryList="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.retry.$replicaType.$SCRIPT_PID.$TSTAMP"
 	local replicaPath
 	local afterSettings="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}.settings"
 	local currentSettings="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeCurrentFile]}.settings"
@@ -1159,6 +1160,8 @@ function deleteList {
 		Logger "Bogus replicaType in [${FUNCNAME[0]}]." "CRITICAL"
 		exit 1
 	fi
+
+	failedList="${INITIATOR[$__stateDirAbsolute]}/$failedDeletionListFromReplica${INITIATOR[$__failedDeletedListFile]}"
 
 	Logger "Creating $replicaType replica deleted file list." "NOTICE"
 	if [ -f "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}" ]; then
@@ -1187,6 +1190,7 @@ function deleteList {
 
 		# Lists made with different (or unknown) settings cannot be compared without checking
 		if [ ! -f "$afterSettings" ] || [ ! -f "$currentSettings" ] || [ "$(cat "$afterSettings")" != "$(cat "$currentSettings")" ]; then
+			Logger "Inclusion / exclusion settings changed since last run. Checking that files considered as deleted do not exist anymore on $replicaType replica." "NOTICE"
 			_RemoveExistingFromDeletedList "$replicaPath" "$replicaType" "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
 			if [ $? -ne 0 ]; then
 				return 1
@@ -1198,22 +1202,22 @@ function deleteList {
 			Logger "Cannot propagate deletions of files with line breaks or control characters in their names. They will be restored on $replicaType replica:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.unsupported.$replicaType.$SCRIPT_PID.$TSTAMP")" "WARN"
 		fi
 
-		# Add delete failed file list to current delete list and then empty it
-		if [ -f "${INITIATOR[$__stateDirAbsolute]}/$failedDeletionListFromReplica${INITIATOR[$__failedDeletedListFile]}" ]; then
-			cat "${INITIATOR[$__stateDirAbsolute]}/$failedDeletionListFromReplica${INITIATOR[$__failedDeletedListFile]}" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
-			subretval=$?
-			if [ $subretval -eq 0 ]; then
-				rm -f "${INITIATOR[$__stateDirAbsolute]}/$failedDeletionListFromReplica${INITIATOR[$__failedDeletedListFile]}"
-			else
-				Logger "Cannot add failed deleted list to current deleted list for replica [$replicaType]." "ERROR" $subretval
+		# Add deletions that failed on the other replica to the current deletion list, unless the files were created again meanwhile
+		# Do not remove the failed list here, it gets replaced once the deletions have been tried again
+		if [ -s "$failedList" ]; then
+			Logger "Trying again deletions that failed on $failedDeletionListFromReplica replica." "NOTICE"
+			cp "$failedList" "$retryList" && _RemoveExistingFromDeletedList "$replicaPath" "$replicaType" "$retryList" && cat "$retryList" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
+			if [ $? -ne 0 ]; then
+				Logger "Cannot add failed deleted list to current deleted list for replica [$replicaType]." "CRITICAL"
+				return 1
 			fi
 		fi
 	else
 		touch "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
 	fi
 
-	# Make sure deletion list does not contain duplicates from faledDeleteListFile
-	uniq "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP"
+	# Make sure deletion list is sorted and does not contain duplicates from failedDeletedListFile
+	sort -u "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP"
 	if [ -f "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
 		FileMove "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
 		if [ $? -ne 0 ]; then
@@ -1688,6 +1692,8 @@ function _deleteLocal {
 	local previousFile=""
 
 	local deletionListFromReplica
+	local failedList="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
+	local newFailedList="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.failed.$replicaType.$SCRIPT_PID.$TSTAMP"
 
 	if [ "$replicaType" == "${INITIATOR[$__type]}" ]; then
 		deletionListFromReplica="${TARGET[$__type]}"
@@ -1697,6 +1703,8 @@ function _deleteLocal {
 		Logger "Bogus replicaType in [${FUNCNAME[0]}]." "CRITICAL"
 		exit 1
 	fi
+
+	> "$newFailedList" || return 1
 
 	if [ ! -d "$replicaDir$deletionDir" ] && [ $_DRYRUN == false ]; then
 		mkdir -p "$replicaDir$deletionDir"
@@ -1716,7 +1724,6 @@ function _deleteLocal {
 						rm -rf "${replicaDir:?}$deletionDir/$files"
 						if [ $? -ne 0 ]; then
 							Logger "Cannot remove [${replicaDir:?}$deletionDir/$files] on $replicaType." "ERROR"
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP"
 						fi
 					fi
 
@@ -1739,8 +1746,7 @@ function _deleteLocal {
 						fi
 						if [ $retval -ne 0 ]; then
 							Logger "Cannot move [$replicaDir$files] to deletion directory [$replicaDir$deletionDir] on $replicaType." "ERROR" $retval
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP"
-							printf '%s\n' "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
+							printf '%s\n' "$files" >> "$newFailedList" || return 1
 						else
 							printf '%s\n' "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
 						fi
@@ -1754,8 +1760,7 @@ function _deleteLocal {
 						Logger "Deleting [$replicaDir$files]." "VERBOSE"
 						if [ $retval -ne 0 ]; then
 							Logger "Cannot delete [$replicaDir$files] on $replicaType." "ERROR" $retval
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP"
-							printf '%s\n' "$files" >> "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}"
+							printf '%s\n' "$files" >> "$newFailedList" || return 1
 						else
 							printf '%s\n' "$files" >> "$RUN_DIR/$PROGRAM.delete.$replicaType.$SCRIPT_PID.$TSTAMP"
 						fi
@@ -1765,11 +1770,17 @@ function _deleteLocal {
 			previousFile="$files"
 		fi
 	done < "${INITIATOR[$__stateDirAbsolute]}/$deletionListFromReplica${INITIATOR[$__deletedListFile]}"
-	if [ -f "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
+
+	# Failed deletions are tried again on next run. Without that list they would be forgotten, and the files would come back
+	FileMove "$newFailedList" "$failedList"
+	if [ $? -ne 0 ]; then
+		Logger "Cannot save list of failed deletions [$failedList]." "CRITICAL"
 		return 1
-	else
-		return 0
 	fi
+	if [ -s "$failedList" ]; then
+		Logger "Some deletions failed on $replicaType replica. They will be tried again on next run." "ERROR"
+	fi
+	return 0
 }
 
 function _deleteRemote {
@@ -1835,8 +1846,8 @@ include #### FileMove SUBSET ####
 
 function _deleteRemoteSub {
 	## Empty earlier failed delete list
-	> "$FAILED_DELETE_LIST"
-	> "$SUCCESS_DELETE_LIST"
+	> "$FAILED_DELETE_LIST" || return 1
+	> "$SUCCESS_DELETE_LIST" || return 1
 
 	parentdir=
 	previousFile=""
@@ -1860,7 +1871,6 @@ function _deleteRemoteSub {
 						rm -rf "$REPLICA_DIR$DELETION_DIR/$files"
 						if [ $? -ne 0 ]; then
 							RemoteLogger "Cannot remove [$REPLICA_DIR$DELETION_DIR/$files] on $REPLICA_TYPE." "ERROR"
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP"
 						fi
 					fi
 
@@ -1884,9 +1894,8 @@ function _deleteRemoteSub {
 						fi
 						if [ $retval -ne 0 ]; then
 							RemoteLogger "Cannot move [$REPLICA_DIR$files] to deletion directory [$REPLICA_DIR$DELETION_DIR] on $REPLICA_TYPE." "ERROR" $retval
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP"
 							# Using $files instead of $REPLICA_DIR$files here so the list is ready for next run
-							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST"
+							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST" || return 1
 						else
 							printf '%s\n' "$files" >> "$SUCCESS_DELETE_LIST"
 						fi
@@ -1894,14 +1903,13 @@ function _deleteRemoteSub {
 				fi
 			else
 				if [ $_DRYRUN == false ]; then
-					if [ -e "$REPLICA_DIR$files" ] || [ -e "$REPLICA_DIR$files" ]; then
+					if [ -e "$REPLICA_DIR$files" ] || [ -L "$REPLICA_DIR$files" ]; then
 						RemoteLogger "Deleting [$REPLICA_DIR$files]." "VERBOSE"
 						rm -rf "$REPLICA_DIR$files"
 						retval=$?
 						if [ $retval -ne 0 ]; then
 							RemoteLogger "Cannot delete [$REPLICA_DIR$files] on $REPLICA_TYPE." "ERROR" $retval
-							echo "1" > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP"
-							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST"
+							printf '%s\n' "$files" >> "$FAILED_DELETE_LIST" || return 1
 						else
 							printf '%s\n' "$files" >> "$SUCCESS_DELETE_LIST"
 						fi
@@ -1911,13 +1919,15 @@ function _deleteRemoteSub {
 			previousFile="$files"
 		fi
 	done < "$FILE_LIST"
-	if [ -f "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.subshellError.$REPLICA_TYPE.$SCRIPT_PID.$TSTAMP" ]; then
-		return 1
+	# Return code 3 = some deletions failed, and are in the failed list
+	if [ -s "$FAILED_DELETE_LIST" ]; then
+		return 3
 	else
 		return 0
 	fi
 }
 	_deleteRemoteSub
+	retval=$?
 	CleanUp
 	exit $retval
 ENDSSH
@@ -1928,8 +1938,13 @@ ENDSSH
 		_LogRemoteOutput "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP" "VERBOSE" "Truncated output:\n"
 	fi
 
-	## Copy back the deleted failed file list
-	rsyncCmd="$(type -p $RSYNC_EXECUTABLE) -r --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" -e \"$RSYNC_SSH_CMD\" --include \"$(dirname "${TARGET[$__stateDirAbsolute]}")\" --include \"${TARGET[$__stateDirAbsolute]}\" --include \"${TARGET[$__stateDirAbsolute]}/$replicaType${TARGET[$__failedDeletedListFile]}\" --include \"${TARGET[$__stateDirAbsolute]}/$replicaType${TARGET[$__successDeletedListFile]}\" --exclude='*' $REMOTE_USER@$REMOTE_HOST:\"'${TARGET[$__replicaDir]}'\" \"${INITIATOR[$__replicaDir]}\" > \"$RUN_DIR/$PROGRAM.remote_failed_deletion_list_copy.$SCRIPT_PID.$TSTAMP\""
+	if [ $retval -ne 0 ] && [ $retval -ne 3 ]; then
+		# The lists on the remote side are incomplete, do not replace ours
+		return $retval
+	fi
+
+	## Copy back the failed and successful deletion lists. The failed ones are tried again on next run. Without that list they would be forgotten, and the files would come back
+	rsyncCmd="$(type -p $RSYNC_EXECUTABLE) --ignore-times --rsync-path=\"env LC_ALL=C env _REMOTE_TOKEN=$_REMOTE_TOKEN $RSYNC_PATH\" -e \"$RSYNC_SSH_CMD\" $REMOTE_USER@$REMOTE_HOST:\"'$failedDeleteList'\" $REMOTE_USER@$REMOTE_HOST:\"'$successDeleteList'\" \"${INITIATOR[$__stateDirAbsolute]}/\" > \"$RUN_DIR/$PROGRAM.remote_failed_deletion_list_copy.$SCRIPT_PID.$TSTAMP\""
 	Logger "RSYNC_CMD: $rsyncCmd" "DEBUG"
 	eval "$rsyncCmd" 2>> "$LOG_FILE"
 	if [ $? -ne 0 ]; then
@@ -1939,6 +1954,11 @@ ENDSSH
 			Logger "Truncated output:\n$(head -c16384 "$RUN_DIR/$PROGRAM.remote_failed_deletion_list_copy.$SCRIPT_PID.$TSTAMP")" "NOTICE"
 		fi
 		return 1
+	fi
+
+	if [ $retval -eq 3 ]; then
+		Logger "Some deletions failed on $replicaType replica. They will be tried again on next run." "ERROR"
+		return 0
 	fi
 	return $retval
 }
@@ -1967,6 +1987,7 @@ function deletionPropagation {
 			fi
 		else
 			Logger "Skipping deletion on replica $replicaType." "NOTICE"
+			rm -f "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}" "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__successDeletedListFile]}"
 		fi
 	elif [ "$replicaType" == "${TARGET[$__type]}" ]; then
 		if [ $(ArrayContains "${TARGET[$__type]}" "${SKIP_DELETION[@]}") -eq 0 ]; then
@@ -1985,6 +2006,7 @@ function deletionPropagation {
 			fi
 		else
 			Logger "Skipping deletion on replica $replicaType." "NOTICE"
+			rm -f "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__failedDeletedListFile]}" "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__successDeletedListFile]}"
 		fi
 	fi
 }
@@ -2854,7 +2876,7 @@ function Summary {
 
 	Logger "File deletions: INITIATOR << >> TARGET" "ALWAYS"
 	if [ "$REMOTE_OPERATION" == true ]; then
-		_SummaryFromDeleteFile "${TARGET[$__replicaDir]}" "${INITIATOR[$__stateDirAbsolute]}/target${TARGET[$__successDeletedListFile]}" "- >>"
+		_SummaryFromDeleteFile "${TARGET[$__replicaDir]}" "${INITIATOR[$__stateDirAbsolute]}/target${TARGET[$__successDeletedListFile]}" ">>"
 	else
 		_SummaryFromDeleteFile "${TARGET[$__replicaDir]}" "$RUN_DIR/$PROGRAM.delete.target.$SCRIPT_PID.$TSTAMP" ">>"
 	fi
