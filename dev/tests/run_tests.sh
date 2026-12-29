@@ -974,6 +974,60 @@ function test_handle_symlinks () {
 	done
 }
 
+function test_IncompleteFileList () {
+	local side
+	local other
+
+	# Tests may run as root, which can read everything. Use a symlink with a missing referent and COPY_SYMLINKS=true, which cannot be listed even by root
+	SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "COPY_SYMLINKS" true
+	SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "COPY_SYMLINKS" true
+
+	for i in "${osyncParameters[@]}"; do
+		for side in "$INITIATOR_DIR" "$TARGET_DIR"; do
+			if [ "$side" == "$INITIATOR_DIR" ]; then
+				other="$TARGET_DIR"
+			else
+				other="$INITIATOR_DIR"
+			fi
+
+			cd "$OSYNC_DIR"
+			PrepareLocalDirs
+			echo "content" > "$side/link"
+			echo "1" > "$side/file1"
+			echo "2" > "$side/file2"
+
+			COPY_SYMLINKS=true REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "First run with parameters [$i]." "0" $?
+			[ -f "$other/link" ]
+			assertEquals "File [$other/link] must be synchronized" "0" $?
+
+			rm -f "$side/link"
+			ln -s "$OSYNC_TESTS_DIR/missing" "$side/link"
+			COPY_SYMLINKS=true REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Incomplete list of [$side] must be refused with parameters [$i]." "1" $?
+			[ -f "$other/link" ]
+			assertEquals "File [$other/link] must not be considered as deleted" "0" $?
+
+			# Deletions made on both replicas before the next run must not be missed
+			rm -f "$other/file1"
+			rm -f "$side/file2"
+			rm -f "$side/link"
+			echo "content" > "$side/link"
+			COPY_SYMLINKS=true REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run with complete list again with parameters [$i]." "0" $?
+			[ -f "$other/link" ] && [ -f "$side/link" ]
+			assertEquals "File [link] must exist in both replicas" "0" $?
+			[ ! -f "$side/file1" ] && [ ! -f "$other/file1" ]
+			assertEquals "Deletion made on [$other] must be propagated" "0" $?
+			[ ! -f "$side/file2" ] && [ ! -f "$other/file2" ]
+			assertEquals "Deletion made on [$side] must be propagated" "0" $?
+		done
+	done
+
+	SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "COPY_SYMLINKS" false
+	SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "COPY_SYMLINKS" false
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 

@@ -962,8 +962,9 @@ function treeList {
 	local replicaPath="${1}" # path to the replica for which a tree needs to be constructed
 	local replicaType="${2}" # replica type: initiator, target
 	local treeFilename="${3}" # filename to output tree (will be prefixed with $replicaType)
+	local allowIncomplete="${4:-false}" # Only log an error if some files cannot be listed (true) or fail (false). Lists used to detect deletions must be complete, since missing entries are considered as deleted
 
-	__CheckArguments 3 $# "$@"	#__WITH_PARANOIA_DEBUG
+	__CheckArguments 3-4 $# "$@"	#__WITH_PARANOIA_DEBUG
 
 	local retval
 	local rsyncCmd
@@ -992,13 +993,17 @@ function treeList {
 		FileMove "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" "$treeFilename"
 		if [ $? -ne 0 ]; then
 			Logger "Cannot move treeList files \"$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP\" => \"$treeFilename\"". "ERROR"
-			return $retval
+			# Never go on with the list of a former run
+			return 1
 		fi
 	fi
 
 	## Retval 24 = some files vanished while creating list
 	if ([ $retval -eq 0 ] || [ $retval -eq 24 ]) then
 		return $?
+	elif [ $retval -eq 23 ] && [ "$allowIncomplete" != true ]; then
+		Logger "Some files could not be listed in $replicaType replica [$replicaPath]. Stopping here, since they would be considered as deleted. Fix the following items (unreadable files or directories, failing symlinks). If you exclude them instead, run $PROGRAM once with --initialize after adding the exclusion, or they will be deleted from both replicas:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP")" "CRITICAL" $retval
+		return $retval
 	elif [ $retval -eq 23 ]; then
 		Logger "Some files could not be listed in $replicaType replica [$replicaPath]. Check for failing symlinks." "ERROR" $retval
 		Logger "Truncated output:\n$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.error.$SCRIPT_PID.$TSTAMP")" "WARN"
@@ -1812,10 +1817,10 @@ function Initialize {
 
 	Logger "Initializing initiator and target file lists." "NOTICE"
 
-	treeList "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFile]}" &
+	treeList "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFile]}" true &
 	initiatorPid=$!
 
-	treeList "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFile]}" &
+	treeList "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFile]}" true &
 	targetPid=$!
 
 	ExecTasks "$initiatorPid;$targetPid" "Initialize_1" false 0 0 $SOFT_MAX_EXEC_TIME $HARD_MAX_EXEC_TIME false $SLEEP_TIME $KEEP_LOGGING
@@ -1965,28 +1970,9 @@ function Sync {
 
 		ExecTasks "$initiatorPid;$targetPid" "Sync_treeListBefore" false 0 0 $SOFT_MAX_EXEC_TIME $HARD_MAX_EXEC_TIME false $SLEEP_TIME $KEEP_LOGGING
 		if [ $? -ne 0 ]; then
-			IFS=';' read -r -a pidArray <<< "$WAIT_FOR_TASK_COMPLETION_Sync_treeListBefore"
-			initiatorFail=false
-			targetFail=false
-			for pid in "${pidArray[@]}"; do
-				pid=${pid%:*}
-				if [ "$pid" == "$initiatorPid" ]; then
-					echo "${SYNC_ACTION[0]}" > "${INITIATOR[$__initiatorLastActionFile]}"
-					initiatorFail=true
-				elif [ "$pid" == "$targetPid" ]; then
-					echo "${SYNC_ACTION[0]}" > "${INITIATOR[$__targetLastActionFile]}"
-					targetFail=true
-				fi
-			done
-
-			if [ $initiatorFail == false ]; then
-				echo "${SYNC_ACTION[1]}" > "${INITIATOR[$__initiatorLastActionFile]}"
-			fi
-
-			if [ $targetFail == false ]; then
-				echo "${SYNC_ACTION[1]}" > "${INITIATOR[$__targetLastActionFile]}"
-			fi
-
+			# Lists of both replicas must be created again, or deletions made meanwhile on the successful one would be missed
+			echo "${SYNC_ACTION[0]}" > "${INITIATOR[$__initiatorLastActionFile]}"
+			echo "${SYNC_ACTION[0]}" > "${INITIATOR[$__targetLastActionFile]}"
 			exit 1
 		else
 			echo "${SYNC_ACTION[1]}" > "${INITIATOR[$__initiatorLastActionFile]}"
@@ -2255,12 +2241,12 @@ function Sync {
 	## Step 7a & 7b
 	if [ "$resumeInitiator" == "${SYNC_ACTION[7]}" ] || [ "$resumeTarget" == "${SYNC_ACTION[7]}" ]; then
 		if [ "$resumeInitiator" == "${SYNC_ACTION[7]}" ]; then
-			treeList "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFile]}" &
+			treeList "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFile]}" true &
 			initiatorPid=$!
 		fi
 
 		if [ "$resumeTarget" == "${SYNC_ACTION[7]}" ]; then
-			treeList "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFile]}" &
+			treeList "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFile]}" true &
 			targetPid=$!
 		fi
 
