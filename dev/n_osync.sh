@@ -6,8 +6,8 @@
 PROGRAM="osync" # Rsync based two way sync engine with fault tolerance
 AUTHOR="(C) 2013-2023 by Orsiris de Jong"
 CONTACT="http://www.netpower.fr/osync - ozy@netpower.fr"
-PROGRAM_VERSION=1.3.0
-PROGRAM_BUILD=2023061401
+PROGRAM_VERSION=1.4.0-dev
+PROGRAM_BUILD=2026122901
 IS_STABLE=true
 
 CONFIG_FILE_REVISION_REQUIRED=1.3.0
@@ -258,6 +258,60 @@ function CheckCurrentConfigAll {
 
 ###### Osync specific functions (non shared)
 
+# Explains why a replica that lost its osync directory is not synchronized
+function _LogMissingWorkdir {
+	local replicaPath="${1}"
+	local replicaType="${2}"
+
+	__CheckArguments 2 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	local initializeHint="run $PROGRAM once with the same arguments plus --initialize (and without --on-changes)"
+
+	Logger "The $replicaType replica [$replicaPath] seems to have already been synchronized, but its [$OSYNC_DIR] directory is missing. The replica may be unmounted, emptied or replaced. Stopping here before anything gets deleted or copied." "CRITICAL"
+	if [[ "$SYNC_TYPE" == "$replicaType"2* ]]; then
+		# This replica is the source of a one way sync, there is no way to get files back from the other replica
+		Logger "If the replica is just unmounted, mount it and run $PROGRAM again. If files are missing, restore them first. Then $initializeHint. Warning: since this replica is the source of a one way sync [$SYNC_TYPE], the next run will delete all files it does not contain from the other replica." "CRITICAL"
+	else
+		Logger "If the replica is just unmounted, mount it and run $PROGRAM again. If it has really been emptied or replaced, $initializeHint. The next run will then copy the missing files back from the other replica." "CRITICAL"
+	fi
+}
+
+# Tells whether a replica has already been synchronized, in which case it must contain $OSYNC_DIR
+function _IsWorkdirExpected {
+	local replicaType="${1}"
+
+	__CheckArguments 1 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	# The user accepts the replica as it is
+	if [ "$INITIALIZE" == true ] && [ "$_DRYRUN" != true ]; then
+		return 1
+	fi
+
+	if [ -f "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__treeAfterFileNoSuffix]}" ]; then
+		return 0
+	fi
+
+	# One way syncs do not create file lists, but they store their last action once both replicas have been checked
+	if [ "$SYNC_TYPE" != "" ] && [ -f "${INITIATOR[$__stateDirAbsolute]}/$replicaType-last-action-$INSTANCE_ID" ]; then
+		return 0
+	fi
+	return 1
+}
+
+# Must be run before anything gets created in the replica
+function _CheckWorkdirLocal {
+	local replicaPath="${1}"
+	local replicaType="${2}"
+
+	__CheckArguments 2 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	if _IsWorkdirExpected "$replicaType" && [ ! -d "$replicaPath/$OSYNC_DIR" ]; then
+		_LogMissingWorkdir "$replicaPath" "$replicaType"
+		return 1
+	fi
+	return 0
+}
+
 function _CheckReplicasLocal {
 	local replicaPath="${1}"
 	local replicaType="${2}"
@@ -344,6 +398,12 @@ function _CheckReplicasRemote {
 
 	local retval
 	local cmd
+	local workdirExpected=false
+
+	# State files of both replicas are stored on the initiator, so the target cannot know by itself that it has already been synchronized
+	if _IsWorkdirExpected "$replicaType"; then
+		workdirExpected=true
+	fi
 
 	CheckConnectivity3rdPartyHosts
 	CheckConnectivityRemoteHost
@@ -351,7 +411,7 @@ function _CheckReplicasRemote {
 $SSH_CMD env _REMOTE_TOKEN="$_REMOTE_TOKEN" \
 env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'$_LOGGER_SILENT'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
 env _REMOTE_EXECUTION="true" env PROGRAM="'$PROGRAM'" env SCRIPT_PID="'$SCRIPT_PID'" env TSTAMP="'$TSTAMP'" \
-env replicaPath="'$replicaPath'" env stateDir="'$stateDir'" env isCustomStateDir="'$isCustomStateDir'" env CREATE_DIRS="'$CREATE_DIRS'" env DF_CMD="'$DF_CMD'" env MINIMUM_SPACE="'$MINIMUM_SPACE'" \
+env workdirExpected="'$workdirExpected'" env initiatorWorkdirLost="'$initiatorWorkdirLost'" env replicaPath="'$replicaPath'" env stateDir="'$stateDir'" env isCustomStateDir="'$isCustomStateDir'" env CREATE_DIRS="'$CREATE_DIRS'" env DF_CMD="'$DF_CMD'" env MINIMUM_SPACE="'$MINIMUM_SPACE'" \
 env OSYNC_DIR="'$OSYNC_DIR'" \
 env LC_ALL=C $COMMAND_SUDO' bash -s' << 'ENDSSH' > "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" 2>&1
 _REMOTE_TOKEN="(o_0)"
@@ -364,6 +424,14 @@ include #### RemoteLogger SUBSET ####
 include #### CleanUp SUBSET ####
 
 function _CheckReplicasRemoteSub {
+	# Must be run before anything gets created in the replica. Return codes 10 and 11 are explained to the user by the initiator
+	if [ "$workdirExpected" == true ] && [ ! -d "$replicaPath/$OSYNC_DIR" ]; then
+		return 10
+	fi
+	if [ "$initiatorWorkdirLost" == true ] && [ -d "$replicaPath/$OSYNC_DIR" ]; then
+		return 11
+	fi
+
 	if [ ! -d "$replicaPath" ]; then
 		if [ "$CREATE_DIRS" == true ]; then
 			mkdir -p "$replicaPath/$OSYNC_DIR"
@@ -436,7 +504,11 @@ CleanUp
 exit $retval
 ENDSSH
 	retval=$?
-	if [ $retval -ne 0 ]; then
+	if [ $retval -eq 10 ]; then
+		_LogMissingWorkdir "$replicaPath" "$replicaType"
+	elif [ $retval -eq 11 ]; then
+		_LogMissingWorkdir "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}"
+	elif [ $retval -ne 0 ]; then
 		Logger "Failed to check remote replica." "CRITICAL" $retval
 	fi
 	if [ -s "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
@@ -448,6 +520,8 @@ ENDSSH
 	if [ $retval -ne 0 ]; then
 		return $retval
 	else
+		# Proof of success for CheckReplicas, see there
+		touch "$RUN_DIR/$PROGRAM._CheckReplicasRemote.success.$SCRIPT_PID.$TSTAMP"
 		return 0
 	fi
 }
@@ -458,6 +532,7 @@ function CheckReplicas {
 	local initiatorPid
 	local targetPid
 	local retval
+	local initiatorWorkdirLost=false	# Also used by _CheckReplicasRemote
 
 	if [ "$REMOTE_OPERATION" != true ]; then
 		if [ "${INITIATOR[$__replicaDir]}" == "${TARGET[$__replicaDir]}" ]; then
@@ -479,6 +554,40 @@ function CheckReplicas {
 		target_state_dir="${TARGET[$__stateDirAbsolute]}"
 	fi
 
+	if [ "$INITIALIZE" == true ] && [ "$_DRYRUN" != true ]; then
+		# Both lists will be created again. Remove them first, so an interrupted initialization can never be followed by a run that compares an emptied replica with its old list
+		rm -f "${INITIATOR[$__stateDirAbsolute]}/${INITIATOR[$__type]}${INITIATOR[$__treeAfterFileNoSuffix]}" "${INITIATOR[$__stateDirAbsolute]}/${TARGET[$__type]}${INITIATOR[$__treeAfterFileNoSuffix]}"
+		if [ $? -ne 0 ]; then
+			Logger "Cannot remove previous file lists in [${INITIATOR[$__stateDirAbsolute]}]." "CRITICAL"
+			exit 1
+		fi
+	fi
+
+	# Check local replicas before the parallel checks below create any missing directory
+	_CheckWorkdirLocal "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" || exit 1
+	if [ "$REMOTE_OPERATION" != true ]; then
+		_CheckWorkdirLocal "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" || exit 1
+	fi
+
+	# An initiator that lost its osync directory usually lost its state files too. When it is the source of a one way sync, the target would be emptied. Rely on the target having an osync directory in that case
+	if [ "$SYNC_TYPE" == "initiator2target" ] && [ ! -d "${INITIATOR[$__replicaDir]}/$OSYNC_DIR" ] && ([ "$INITIALIZE" != true ] || [ "$_DRYRUN" == true ]); then
+		# Do not let the target get its osync directory when the initiator cannot be used anyway
+		if [ ! -d "${INITIATOR[$__replicaDir]}" ] && [ "$CREATE_DIRS" != true ]; then
+			Logger "Local replica path [${INITIATOR[$__replicaDir]}] does not exist or is not writable and CREATE_DIRS is not allowed." "CRITICAL"
+			exit 1
+		fi
+		initiatorWorkdirLost=true
+		if [ "$REMOTE_OPERATION" == true ]; then
+			# Must finish before the initiator check below creates the missing directory
+			_CheckReplicasRemote "${TARGET[$__replicaDir]}" "${TARGET[$__type]}" "$target_state_dir" || exit 1
+			# The target has been checked, and now has an osync directory
+			initiatorWorkdirLost=false
+		elif [ -d "${TARGET[$__replicaDir]}/$OSYNC_DIR" ]; then
+			_LogMissingWorkdir "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}"
+			exit 1
+		fi
+	fi
+
 	_CheckReplicasLocal "${INITIATOR[$__replicaDir]}" "${INITIATOR[$__type]}" "$initiator_state_dir" &
 	initiatorPid=$!
 	if [ "$REMOTE_OPERATION" != true ]; then
@@ -490,6 +599,10 @@ function CheckReplicas {
 	fi
 	ExecTasks "$initiatorPid;$targetPid" "${FUNCNAME[0]}" false 0 0 720 1800 true $SLEEP_TIME $KEEP_LOGGING
 	retval=$?
+	# ExecTasks may miss the exit code of a task that just finished. Never go on without a proof that the remote replica check succeeded
+	if [ $retval -eq 0 ] && [ "$REMOTE_OPERATION" == true ] && [ ! -f "$RUN_DIR/$PROGRAM._CheckReplicasRemote.success.$SCRIPT_PID.$TSTAMP" ]; then
+		retval=1
+	fi
 	if [ $retval -ne 0 ]; then
 		Logger "Cancelling task." "CRITICAL" $retval
 		exit 1

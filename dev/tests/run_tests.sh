@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# osync test suite 2023061401
+# osync test suite 2026122901
 
 
 # Allows the following environment variables
@@ -520,6 +520,133 @@ function test_Deletetion () {
 
 		[ -f "${tFile1/$TARGET_DIR/INITIATOR_DIR}" ]
 		assertEquals "File [${tFile1/$TARGET_DIR/INITIATOR_DIR}] is still in initiator" "1" $?
+	done
+}
+
+function test_MissingWorkdir () {
+	local stateFiles
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir "$INITIATOR_DIR/dir"
+		echo "1" > "$INITIATOR_DIR/dir/file1"
+		echo "2" > "$INITIATOR_DIR/file2"
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+
+		# Emptied target, as if its disk was not mounted
+		rm -rf "$TARGET_DIR"
+		mkdir "$TARGET_DIR"
+
+		# Run twice, since a first refused run must not make the second one pass. A dry initialization must not either
+		for option in "" "--initialize --dry" ""; do
+			REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i $option
+			assertEquals "Emptied target must be refused with parameters [$i $option]." "1" $?
+			[ -f "$INITIATOR_DIR/dir/file1" ] && [ -f "$INITIATOR_DIR/file2" ]
+			assertEquals "Initiator files must be kept" "0" $?
+			assertEquals "Nothing must be created in the emptied target" "" "$(ls -A "$TARGET_DIR")"
+		done
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --initialize
+		assertEquals "Initialize with parameters [$i]." "0" $?
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Run after initialize with parameters [$i]." "0" $?
+
+		for replica in "$INITIATOR_DIR" "$TARGET_DIR"; do
+			[ -f "$replica/dir/file1" ] && [ -f "$replica/file2" ]
+			assertEquals "All files must exist in [$replica]" "0" $?
+		done
+
+		# Normal deletions must still be propagated
+		rm -f "$INITIATOR_DIR/file2"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Deletion run with parameters [$i]." "0" $?
+		[ ! -f "$TARGET_DIR/file2" ]
+		assertEquals "Deletion must be propagated to target" "0" $?
+	done
+
+	# Emptied initiator can only be detected when its state directory is stored elsewhere
+	cd "$OSYNC_DIR"
+	PrepareLocalDirs
+	stateFiles="$OSYNC_TESTS_DIR/initiator-state"
+	echo "1" > "$INITIATOR_DIR/file1"
+	$OSYNC_EXECUTABLE ${osyncParameters[$__quickLocal]} --initiator-state-dir="$stateFiles"
+	assertEquals "First run with custom initiator state dir" "0" $?
+	rm -rf "$INITIATOR_DIR"
+	mkdir "$INITIATOR_DIR"
+	$OSYNC_EXECUTABLE ${osyncParameters[$__quickLocal]} --initiator-state-dir="$stateFiles"
+	assertEquals "Emptied initiator must be refused" "1" $?
+	[ -f "$TARGET_DIR/file1" ]
+	assertEquals "Target file must be kept" "0" $?
+	assertEquals "Nothing must be created in the emptied initiator" "" "$(ls -A "$INITIATOR_DIR")"
+}
+
+function test_MissingWorkdirOneWay () {
+	local syncType
+	local source
+	local destination
+	local emptied
+	local i
+
+	# Config files set their own SYNC_TYPE, so use quick sync parameters only
+	for i in "${osyncParameters[$__quickLocal]}" "${osyncParameters[$__quickRemote]}"; do
+		if [ "$i" == "" ]; then
+			continue
+		fi
+		for syncType in initiator2target target2initiator; do
+			if [ $syncType == "initiator2target" ]; then
+				source="$INITIATOR_DIR"
+				destination="$TARGET_DIR"
+			else
+				source="$TARGET_DIR"
+				destination="$INITIATOR_DIR"
+			fi
+
+			for emptied in "$source" "$destination"; do
+				# The initiator state files are lost with an emptied initiator, which is then just filled again as destination
+				if [ "$emptied" == "$destination" ] && [ $syncType == "target2initiator" ]; then
+					continue
+				fi
+
+				cd "$OSYNC_DIR"
+				PrepareLocalDirs
+				echo "1" > "$source/file1"
+
+				REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --sync-type=$syncType
+				assertEquals "First $syncType run with parameters [$i]." "0" $?
+				REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --sync-type=$syncType
+				assertEquals "Second $syncType run with parameters [$i]." "0" $?
+				[ -f "$destination/file1" ]
+				assertEquals "File must be synchronized" "0" $?
+
+				rm -rf "$emptied"
+				mkdir "$emptied"
+
+				# Run twice, since a first refused run must not make the second one pass
+				for option in "" "--dry" ""; do
+					REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --sync-type=$syncType $option
+					assertEquals "Emptied [$emptied] must be refused in $syncType mode with parameters [$i $option]." "1" $?
+					assertEquals "Nothing must be created in the emptied replica" "" "$(ls -A "$emptied")"
+				done
+
+				if [ "$emptied" == "$source" ]; then
+					[ -f "$destination/file1" ]
+					assertEquals "Destination file must be kept" "0" $?
+					# Restore source
+					echo "1" > "$source/file1"
+				fi
+
+				REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --sync-type=$syncType --initialize
+				assertEquals "Initialize in $syncType mode with parameters [$i]." "0" $?
+				REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --sync-type=$syncType
+				assertEquals "Run after initialize in $syncType mode with parameters [$i]." "0" $?
+				[ -f "$source/file1" ] && [ -f "$destination/file1" ]
+				assertEquals "File must exist in both replicas" "0" $?
+			done
+		done
 	done
 }
 

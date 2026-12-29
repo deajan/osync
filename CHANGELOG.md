@@ -2,6 +2,8 @@
 
 ### Current master
 
+-   Stop when an already synchronized replica has lost its .osync_workdir directory (unmounted, emptied or replaced), instead of deleting its missing files from the other replica
+    - Run osync once with --initialize to accept an emptied or replaced replica. For the source of a one way sync, restore its files first, or they will be deleted from the other replica
 -   Make --log-conflicts non experimental (randomly fails)
 -   ! new option FORCE_CONFLICT_PREVALANCE which will always use Initiator or Target, regardless of best time
 -   ! target-helper: destination mails etc on target, also, no cmd after on configs
