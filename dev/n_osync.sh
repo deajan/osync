@@ -1794,6 +1794,7 @@ function _deleteRemote {
 
 	local failedDeleteList
 	local successDeleteList
+	local lockContent=""
 
 	local deletionListFromReplica
 
@@ -1808,6 +1809,11 @@ function _deleteRemote {
 
 	failedDeleteList="${TARGET[$__stateDirAbsolute]}/$replicaType${TARGET[$__failedDeletedListFile]}"
 	successDeleteList="${TARGET[$__stateDirAbsolute]}/$replicaType${TARGET[$__successDeletedListFile]}"
+
+	# The remote side goes on when the ssh connection is stopped. Let it check that the replica is still locked by this run before deleting anything
+	if [ $_NOLOCKS != true ]; then
+		lockContent="$SCRIPT_PID@$INSTANCE_ID"
+	fi
 
 	## This is a special coded function. Need to redelcare local functions on remote host, passing all needed variables as escaped arguments to ssh command.
 	## Anything beetween << ENDSSH and ENDSSH will be executed remotely
@@ -1835,6 +1841,7 @@ env _DRYRUN="'$_DRYRUN'" \
 env LOCAL_OS="$REMOTE_OS" \
 env FILE_LIST="'${TARGET[$__stateDirAbsolute]}/$deletionListFromReplica${INITIATOR[$__deletedListFile]}'" env REPLICA_DIR="'$replicaDir'" env SOFT_DELETE="'$SOFT_DELETE'" \
 env DELETION_DIR="'$deletionDir'" env FAILED_DELETE_LIST="'$failedDeleteList'" env SUCCESS_DELETE_LIST="'$successDeleteList'" env REPLICA_TYPE="'$replicaType'" \
+env LOCK_FILE="'${TARGET[$__lockFile]}'" env LOCK_CONTENT="'$lockContent'" \
 env LC_ALL=C $COMMAND_SUDO' bash -s' << 'ENDSSH' >> "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP" 2>&1
 _REMOTE_TOKEN="(o_0)"
 include #### RUN_DIR SUBSET ####
@@ -1844,7 +1851,25 @@ include #### RemoteLogger SUBSET ####
 include #### CleanUp SUBSET ####
 include #### FileMove SUBSET ####
 
+# Checks that the replica is still locked by the run that launched this script
+function _isStillLocked {
+	local currentLock=""
+
+	if [ "$LOCK_CONTENT" == "" ]; then
+		return 0
+	fi
+	if [ -f "$LOCK_FILE" ]; then
+		IFS='' read -r currentLock < "$LOCK_FILE"
+	fi
+	[ "$currentLock" == "$LOCK_CONTENT" ]
+}
+
 function _deleteRemoteSub {
+	if ! _isStillLocked; then
+		RemoteLogger "Replica $REPLICA_TYPE is not locked by this run anymore. Stopping deletions." "ERROR"
+		return 1
+	fi
+
 	## Empty earlier failed delete list
 	> "$FAILED_DELETE_LIST" || return 1
 	> "$SUCCESS_DELETE_LIST" || return 1
@@ -1864,6 +1889,10 @@ function _deleteRemoteSub {
 	while IFS='' read -r files; do
 		## On every run, check wheter the next item is already deleted because it is included in a directory already deleted
 		if [[ "$files" != "$previousFile/"* ]] && [ "$files" != "" ]; then
+			if ! _isStillLocked; then
+				RemoteLogger "Replica $REPLICA_TYPE is not locked by this run anymore. Stopping deletions." "ERROR"
+				return 1
+			fi
 
 			if [ "$SOFT_DELETE" != false ]; then
 				if [ $_DRYRUN == false ]; then
@@ -2500,7 +2529,7 @@ function Sync {
 
 			ExecTasks "$initiatorPid;$targetPid" "Sync_timestampListAfter" false 0 0 $SOFT_MAX_EXEC_TIME $HARD_MAX_EXEC_TIME false $SLEEP_TIME $KEEP_LOGGING
 			if [ $? -ne 0 ]; then
-				IFS=';' read -r -a pidArray <<< "$WAIT_FOR_TASK_COMPLETION_Sync_timeStampListAfter"
+				IFS=';' read -r -a pidArray <<< "$WAIT_FOR_TASK_COMPLETION_Sync_timestampListAfter"
 				initiatorFail=false
 				targetFail=false
 				for pid in "${pidArray[@]}"; do

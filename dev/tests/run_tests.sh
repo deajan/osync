@@ -1160,8 +1160,8 @@ function test_LateExclusions () {
 		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
 		assertEquals "First run with parameters [$i]." "0" $?
 
-		SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "RSYNC_EXCLUDE_PATTERN" "*.tmp;late dir"
-		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" "*.tmp;late dir"
+		SetConfFileValue "$CONF_DIR/$LOCAL_CONF" "RSYNC_EXCLUDE_PATTERN" '"*.tmp;late dir"'
+		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "RSYNC_EXCLUDE_PATTERN" '"*.tmp;late dir"'
 		rm -f "$INITIATOR_DIR/deletedOnInitiator" "$TARGET_DIR/deletedOnTarget"
 
 		# The second run must not consider the files as deleted either
@@ -1852,6 +1852,75 @@ function test_ParallelExec () {
 	cmd="sleep 4;du /none;sleep 3;du /none;sleep 2"
 	ParallelExec 3 "$cmd" false 1 2 .05 7000 true true false ${FUNCNAME[0]}
 	assertNotEquals "ParallelExec full test 3" "0" $?
+}
+
+function test_TimeLimits () {
+	local conf
+	local dir
+	local run
+	local stubborn="$OSYNC_TESTS_DIR/stubborn.sh"
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+
+		# A command that ignores SIGTERM must not survive its time limit
+		printf '#!/usr/bin/env bash\ntrap "" TERM\ncount=0\nwhile [ $count -lt 60 ]; do sleep 1; count=$((count+1)); done\n' > "$stubborn"
+		chmod +x "$stubborn"
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "LOCAL_RUN_BEFORE_CMD" "\"$stubborn\""
+			SetConfFileValue "$CONF_DIR/$conf" "MAX_EXEC_TIME_PER_CMD_BEFORE" 2
+		done
+		LOCAL_RUN_BEFORE_CMD="$stubborn" MAX_EXEC_TIME_PER_CMD_BEFORE=2 REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Command exceeding its time limit with parameters [$i]." "1" $?
+		pgrep -f "$stubborn" > /dev/null 2>&1
+		assertNotEquals "Command [$stubborn] must be stopped" "0" $?
+		pkill -9 -f "$stubborn" > /dev/null 2>&1
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "LOCAL_RUN_BEFORE_CMD" '""'
+			SetConfFileValue "$CONF_DIR/$conf" "MAX_EXEC_TIME_PER_CMD_BEFORE" 0
+		done
+
+		# Deletions interrupted by the time limit must be done on next run instead of being undone
+		PrepareLocalDirs
+		mkdir -p "$INITIATOR_DIR/dir"
+		echo "1" > "$INITIATOR_DIR/dir/slow1"
+		echo "1" > "$INITIATOR_DIR/dir/slow2"
+		echo "1" > "$INITIATOR_DIR/keep"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+		rm -f "$TARGET_DIR/dir/slow1" "$TARGET_DIR/dir/slow2"
+
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "HARD_MAX_EXEC_TIME" 10
+		done
+		(
+		function mv {
+			if [[ "$*" == *"/dir/slow"* ]]; then
+				sleep 30
+			fi
+			command mv "$@"
+		}
+		export -f mv
+		HARD_MAX_EXEC_TIME=10 REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		)
+		assertEquals "Deletions exceeding the time limit with parameters [$i]." "1" $?
+		[ -f "$INITIATOR_DIR/dir/slow1" ] && [ -f "$INITIATOR_DIR/dir/slow2" ]
+		assertEquals "Deletions must have been interrupted" "0" $?
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "HARD_MAX_EXEC_TIME" 10600
+		done
+
+		for run in 1 2; do
+			REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run [$run] after interrupted deletions with parameters [$i]." "0" $?
+			for dir in "$INITIATOR_DIR" "$TARGET_DIR"; do
+				[ ! -e "$dir/dir/slow1" ] && [ ! -e "$dir/dir/slow2" ] && [ -f "$dir/keep" ]
+				assertEquals "Interrupted deletions must be done in [$dir] on run [$run]" "0" $?
+			done
+		done
+	done
+	rm -f "$stubborn"
 }
 
 function test_timedExecution () {

@@ -2,6 +2,9 @@
 
 ### Current master
 
+-   Fix tasks stopped by a time limit being considered as finished, so interrupted deletions were skipped on next run and the files came back
+-   Fix time limits not stopping processes that ignore SIGTERM. They now get force killed after 15 seconds
+-   Fix deletions still going on on remote targets after osync has been stopped
 -   Fix failed deletions on remote targets, which were never tried again and made the file come back
     - A failed deletion does not stop the sync anymore. It is reported as error (exit code 1) and tried again on every run, unless the file is created again
 -   Fix broken symlinks not being deleted on remote targets with SOFT_DELETE=false

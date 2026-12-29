@@ -357,10 +357,61 @@ function IsInteger {
 }
 #### IsInteger SUBSET END ####
 
+# Lists all children and grandchildren of the given space separated pids, except those already given
+function _GetChildPids {
+	local pids="${1}"
+
+	local todo="$pids"
+	local found=""
+	local child
+	local children
+	local pid
+
+	while [ "$todo" != "" ]; do
+		children=""
+		for pid in $todo; do
+			for child in $(pgrep -P "$pid" 2> /dev/null); do
+				if [[ " $pids $found " != *" $child "* ]]; then
+					found="$found $child"
+					children="$children $child"
+				fi
+			done
+		done
+		todo="${children# }"
+	done
+	echo "$found"
+}
+
+# Filters the given space separated pids, only keeping those that are still running
+function _GetRunningPids {
+	local pids="${1}"
+
+	local pid
+	local pidState
+	local running=""
+
+	for pid in $pids; do
+		if kill -0 "$pid" > /dev/null 2>&1; then
+			# Zombies have already finished, but still answer to kill -0
+			pidState="$(eval "$PROCESS_STATE_CMD")"
+			if [ "${pidState:0:1}" != "Z" ]; then
+				running="$running $pid"
+			fi
+		fi
+	done
+	echo "${running# }"
+}
+
 # Portable child (and grandchild) kill function tester under Linux, BSD and MacOS X
+# Returns 1 if there are still processes running
 function KillChilds {
 	local pid="${1}" # Parent pid to kill children
 	local self="${2:-false}" # Should parent be killed too ?
+
+	local pids
+	local beginTime
+	local graceTime=15	# Time (in seconds) to let processes terminate gracefully (and trap actions happen) before force killing them
+	local killTime=5	# Time (in seconds) to wait for force killed processes to disappear
 
 	# Paranoid checks, we can safely assume that $pid should not be 0 nor 1
 	if [ $(IsInteger "$pid") -eq 0 ] || [ "$pid" == "" ] || [ "$pid" == "0" ] || [ "$pid" == "1" ]; then
@@ -368,44 +419,44 @@ function KillChilds {
 		return 1
 	fi
 
-	if kill -0 "$pid" > /dev/null 2>&1; then
-		if children="$(pgrep -P "$pid")"; then
-			if [[ "$pid" == *"$children"* ]]; then
-				Logger "Bogus pgrep implementation." "CRITICAL"
-				children="${children/$pid/}"
-			fi
-			for child in $children; do
-				Logger "Launching KillChilds \"$child\" true" "DEBUG"	#__WITH_PARANOIA_DEBUG
-				KillChilds "$child" true
-			done
-		fi
+	# Parents come first in list, so they cannot launch anything else once their children are stopped
+	pids="$(_GetChildPids "$pid")"
+	if [ "$self" == true ]; then
+		pids="$pid $pids"
 	fi
 
-	# Try to kill nicely, if not, wait 15 seconds to let Trap actions happen before killing
-	if [ "$self" == true ]; then
-		# We need to check for pid again because it may have disappeared after recursive function call
-		if kill -0 "$pid" > /dev/null 2>&1; then
-			log "Sent SIGTERM to process [$pid]." "DEBUG"
-                        kill -s TERM "$pid"
-			if [ $? -ne 0 ]; then
-				sleep 60 # Arbitrary wait time to let process terminate gracefully
-				if kill -0 "$pid" > /dev/null 2>&1; then
-					log "Sending SIGTERM to process [$pid] failed." "DEBUG"
-					kill -9 "$pid"
-					if [ $? -ne 0 ]; then
-						log "Sending SIGKILL to process [$pid] failed." "DEBUG"
-						return 1
-					fi	# Simplify the return 0 logic here
-				else
-					return 0
-				fi
-                        fi
-		else
-			return 0
-		fi
-	else
+	pids="$(_GetRunningPids "$pids")"
+	if [ "$pids" == "" ]; then
 		return 0
 	fi
+
+	Logger "Sending SIGTERM to processes [$pids]." "DEBUG"
+	kill -s TERM $pids > /dev/null 2>&1
+
+	beginTime=$SECONDS
+	while [ $((SECONDS - beginTime)) -le $graceTime ]; do
+		pids="$(_GetRunningPids "$pids")"
+		if [ "$pids" == "" ]; then
+			return 0
+		fi
+		sleep .1
+	done
+
+	# Remaining processes may have launched other ones meanwhile
+	pids="$pids$(_GetChildPids "$pids")"
+	Logger "Processes [$pids] do not stop. Sending SIGKILL." "DEBUG"
+	kill -s KILL $pids > /dev/null 2>&1
+
+	beginTime=$SECONDS
+	while [ $((SECONDS - beginTime)) -le $killTime ]; do
+		pids="$(_GetRunningPids "$pids")"
+		if [ "$pids" == "" ]; then
+			return 0
+		fi
+		sleep .1
+	done
+	Logger "Processes [$pids] are still running after SIGKILL." "DEBUG"
+	return 1
 }
 
 function KillAllChilds {
@@ -1047,7 +1098,14 @@ function ExecTasks {
 					fi
 				fi
 				errorcount=$((errorcount+1))
+				# Stopped tasks did not finish, so the caller must be able to know which ones need to be run again
+				if [ "$failedPidsList" == "" ]; then
+					failedPidsList="$pid:143"
+				else
+					failedPidsList="$failedPidsList;$pid:143"
+				fi
 			done
+			eval "WAIT_FOR_TASK_COMPLETION_$id=\"$failedPidsList\""
 			if [ $noTimeErrorLog != true ]; then
 				SendAlert true
 			fi
