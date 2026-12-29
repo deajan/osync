@@ -72,16 +72,18 @@ function TrapStop {
 function TrapQuit {
 	local exitcode
 
+	# Must happen before checking the alert flags, so unlock failures are reported too
+	UnlockReplicas
+
 	# Get ERROR / WARN alert flags from subprocesses that call Logger
-	if [ -f "$RUN_DIR/$PROGRAM.Logger.warn.$SCRIPT_PID.$TSTAMP" ]; then
+	if [ -f "$RUN_DIR/$PROGRAM.WARN_ALERT.$SCRIPT_PID.$TSTAMP" ]; then
 		WARN_ALERT=true
 	fi
-	if [ -f "$RUN_DIR/$PROGRAM.Logger.error.$SCRIPT_PID.$TSTAMP" ]; then
+	if [ -f "$RUN_DIR/$PROGRAM.ERROR_ALERT.$SCRIPT_PID.$TSTAMP" ]; then
 		ERROR_ALERT=true
 	fi
 
 	if [ $ERROR_ALERT == true ]; then
-		UnlockReplicas
 		if [ "$RUN_AFTER_CMD_ON_ERROR" == true ]; then
 			RunAfterHook
 		fi
@@ -94,7 +96,6 @@ function TrapQuit {
 		fi
 		exitcode=1
 	elif [ $WARN_ALERT == true ]; then
-		UnlockReplicas
 		if [ "$RUN_AFTER_CMD_ON_ERROR" == true ]; then
 			RunAfterHook
 		fi
@@ -107,7 +108,6 @@ function TrapQuit {
 		fi
 		exitcode=2	# Warning exit code must not force daemon mode to quit
 	else
-		UnlockReplicas
 		RunAfterHook
 		Logger "$PROGRAM finished." "ALWAYS"
 		if [ "$ALWAYS_SEND_MAILS" == true ];
@@ -120,6 +120,33 @@ function TrapQuit {
 	KillChilds $SCRIPT_PID > /dev/null 2>&1
 
 	exit $exitcode
+}
+
+# Logs the output of a remote function. RemoteLogger cannot set alert flags on the initiator, so its messages are recognized by their color
+# The output is logged with the highest level found, or with the given level if there are no warnings nor errors
+function _LogRemoteOutput {
+	local outputFile="${1}"		# File containing the remote output
+	local level="${2}"		# Log level to use without warnings nor errors
+	local header="${3}"		# Optional text to log before the output
+
+	__CheckArguments 2-3 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	local linePrefix=$'^(RTIME: [0-9]+ - |R .* - )?\e\\['	# See _LOGGER_PREFIX in RemoteLogger
+
+	if [ ! -s "$outputFile" ]; then
+		return 0
+	fi
+
+	if LC_ALL=C grep -E "${linePrefix}(31|1;33;41)m" "$outputFile" > /dev/null 2>&1; then
+		level="ERROR"
+	elif [ "$level" != "ERROR" ] && LC_ALL=C grep -E "${linePrefix}33m" "$outputFile" > /dev/null 2>&1; then
+		level="WARN"
+	fi
+
+	(
+	_LOGGER_PREFIX=""
+	Logger "$header$(head -c16384 "$outputFile")" "$level"
+	)
 }
 
 function CheckEnvironment {
@@ -408,8 +435,9 @@ function _CheckReplicasRemote {
 	CheckConnectivity3rdPartyHosts
 	CheckConnectivityRemoteHost
 
+# _LOGGER_SILENT must stay false on remote side, or warnings and errors would get lost. The output is logged by _LogRemoteOutput
 $SSH_CMD env _REMOTE_TOKEN="$_REMOTE_TOKEN" \
-env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'$_LOGGER_SILENT'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
+env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'false'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
 env _REMOTE_EXECUTION="true" env PROGRAM="'$PROGRAM'" env SCRIPT_PID="'$SCRIPT_PID'" env TSTAMP="'$TSTAMP'" \
 env workdirExpected="'$workdirExpected'" env initiatorWorkdirLost="'$initiatorWorkdirLost'" env replicaPath="'$replicaPath'" env stateDir="'$stateDir'" env isCustomStateDir="'$isCustomStateDir'" env CREATE_DIRS="'$CREATE_DIRS'" env DF_CMD="'$DF_CMD'" env MINIMUM_SPACE="'$MINIMUM_SPACE'" \
 env OSYNC_DIR="'$OSYNC_DIR'" \
@@ -511,12 +539,7 @@ ENDSSH
 	elif [ $retval -ne 0 ]; then
 		Logger "Failed to check remote replica." "CRITICAL" $retval
 	fi
-	if [ -s "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
-		(
-		_LOGGER_PREFIX=""
-		Logger "$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP")" "NOTICE"
-		)
-	fi
+	_LogRemoteOutput "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" "NOTICE"
 	if [ $retval -ne 0 ]; then
 		return $retval
 	else
@@ -704,8 +727,9 @@ function _HandleLocksRemote {
 	fi
 
 # passing initiatorRunningPids as litteral string (has to be run through eval to be an array again)
+# _LOGGER_SILENT must stay false on remote side, or warnings and errors would get lost. The output is logged by _LogRemoteOutput
 $SSH_CMD env _REMOTE_TOKEN="$_REMOTE_TOKEN" \
-env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'$_LOGGER_SILENT'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
+env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'false'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
 env _REMOTE_EXECUTION="true" env PROGRAM="'$PROGRAM'" env SCRIPT_PID="'$SCRIPT_PID'" env TSTAMP="'$TSTAMP'" \
 env replicaStateDir="'$replicaStateDir'" env initiatorRunningPidsFlat="\"(${initiatorRunningPids[@]})\"" env lockfile="'$lockfile'" env replicaType="'$replicaType'" env overwrite="'$overwrite'" \
 env INSTANCE_ID="'$INSTANCE_ID'" env FORCE_STRANGER_LOCK_RESUME="'$FORCE_STRANGER_LOCK_RESUME'" \
@@ -796,12 +820,7 @@ ENDSSH
 	if [ $retval -ne 0 ]; then
 		Logger "Remote lock handling failed." "CRITICAL" $retval
 	fi
-	if [ -s "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" ]; then
-		(
-		_LOGGER_PREFIX=""
-		Logger "$(head -c16384 "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP")" "NOTICE"
-		)
-	fi
+	_LogRemoteOutput "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP" "NOTICE"
 	if [ $retval -ne 0 ]; then
 		return 1
 	fi
@@ -1643,8 +1662,9 @@ function _deleteRemote {
 	fi
 
 #TODO: change $REPLICA_TYPE to $replicaType as in other remote functions, also applies to all other not standard env variables here
+# _LOGGER_SILENT must stay false on remote side, or warnings and errors would get lost. The output is logged by _LogRemoteOutput
 $SSH_CMD env _REMOTE_TOKEN="$_REMOTE_TOKEN" \
-env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'$_LOGGER_SILENT'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
+env _DEBUG="'$_DEBUG'" env _PARANOIA_DEBUG="'$_PARANOIA_DEBUG'" env _LOGGER_SILENT="'false'" env _LOGGER_VERBOSE="'$_LOGGER_VERBOSE'" env _LOGGER_PREFIX="'$_LOGGER_PREFIX'" env _LOGGER_ERR_ONLY="'$_LOGGER_ERR_ONLY'" \
 env _REMOTE_EXECUTION="true" env PROGRAM="'$PROGRAM'" env SCRIPT_PID="'$SCRIPT_PID'" env TSTAMP="'$TSTAMP'" \
 env _DRYRUN="'$_DRYRUN'" \
 env LOCAL_OS="$REMOTE_OS" \
@@ -1744,11 +1764,10 @@ function _deleteRemoteSub {
 	exit $retval
 ENDSSH
 	retval=$?
-	if [ -s "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP" ] && ([ $retval -ne 0 ] || [ "$_LOGGER_VERBOSE" == true ]); then
-		(
-		_LOGGER_PREFIX=""
-		Logger "Truncated output:\n$(head -c16384 "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP")" "ERROR"
-		)
+	if [ $retval -ne 0 ]; then
+		_LogRemoteOutput "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP" "ERROR" "Truncated output:\n"
+	else
+		_LogRemoteOutput "$RUN_DIR/$PROGRAM.remote_deletion.$SCRIPT_PID.$TSTAMP" "VERBOSE" "Truncated output:\n"
 	fi
 
 	## Copy back the deleted failed file list

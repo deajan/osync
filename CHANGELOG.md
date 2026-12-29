@@ -2,6 +2,8 @@
 
 ### Current master
 
+-   Fix warnings and errors from subprocesses that were neither reflected in the exit code nor sent by mail (regression in v1.3), and also report those of the remote side
+    - Runs with warnings, like low disk space, now exit with code 2, send an alert mail, and only execute the commands to run after sync when RUN_AFTER_CMD_ON_ERROR=true
 -   Stop when some files cannot be listed (unreadable directory, broken symlink with COPY_SYMLINKS=true), instead of considering them as deleted
 -   Fix exit codes of finished tasks which could randomly be lost, so failed steps like a refused lock were ignored (regression in current master only)
 -   Stop when an already synchronized replica has lost its .osync_workdir directory (unmounted, emptied or replaced), instead of deleting its missing files from the other replica

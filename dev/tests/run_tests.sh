@@ -1028,6 +1028,49 @@ function test_IncompleteFileList () {
 	SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "COPY_SYMLINKS" false
 }
 
+function test_Alerts () {
+	local option
+	local conf
+
+	# Warnings raised in subprocesses or on the remote side must be reflected in the exit code
+
+	for i in "${osyncParameters[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		echo "1" > "$INITIATOR_DIR/file1"
+
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "MINIMUM_SPACE" 999999999999999
+		done
+		MINIMUM_SPACE=999999999999999 REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Low disk space must be reported as warning with parameters [$i]." "2" $?
+		[ -f "$TARGET_DIR/file1" ]
+		assertEquals "File [$TARGET_DIR/file1] must be synchronized despite the warning" "0" $?
+
+		for conf in "$LOCAL_CONF" "$REMOTE_CONF"; do
+			SetConfFileValue "$CONF_DIR/$conf" "MINIMUM_SPACE" 10240
+		done
+		rm -f "$INITIATOR_DIR/file1"
+		MINIMUM_SPACE=1024 REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i --verbose
+		assertEquals "Run without warnings and with a deletion with parameters [$i]." "0" $?
+	done
+
+	if [ "$LOCAL_OS" != "msys" ] && [ "$LOCAL_OS" != "Cygwin" ]; then
+		# Resuming a lock of another instance is a warning that only exists on the remote side
+		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "FORCE_STRANGER_LOCK_RESUME" true
+		for i in "${osyncParameters[$__quickRemote]}" "${osyncParameters[$__confRemote]}"; do
+			for option in "" "--silent" "--errors-only"; do
+				PrepareLocalDirs
+				mkdir -p "$TARGET_DIR/$OSYNC_WORKDIR"
+				echo 65536@bogusinstance > "$TARGET_DIR/$OSYNC_WORKDIR/lock"
+				FORCE_STRANGER_LOCK_RESUME=true REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i $option
+				assertEquals "Remote warning must be reported with parameters [$i $option]." "2" $?
+			done
+		done
+		SetConfFileValue "$CONF_DIR/$REMOTE_CONF" "FORCE_STRANGER_LOCK_RESUME" false
+	fi
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 
