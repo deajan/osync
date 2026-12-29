@@ -599,7 +599,7 @@ function CheckReplicas {
 	fi
 	ExecTasks "$initiatorPid;$targetPid" "${FUNCNAME[0]}" false 0 0 720 1800 true $SLEEP_TIME $KEEP_LOGGING
 	retval=$?
-	# ExecTasks may miss the exit code of a task that just finished. Never go on without a proof that the remote replica check succeeded
+	# Going on after a failed check may delete files, so do not rely on ExecTasks result only, but also require a proof that the remote replica check succeeded
 	if [ $retval -eq 0 ] && [ "$REMOTE_OPERATION" == true ] && [ ! -f "$RUN_DIR/$PROGRAM._CheckReplicasRemote.success.$SCRIPT_PID.$TSTAMP" ]; then
 		retval=1
 	fi

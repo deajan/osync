@@ -1489,6 +1489,29 @@ function test_WaitForTaskCompletion () {
 	assertEquals "WaitForTaskCompletion test 5" "2" $?
 }
 
+function test_ExecTasksProcessStates () {
+	local pids
+	local state
+	local PROCESS_STATE_CMD	# Overrides the global command for this test only
+
+	# Exit codes must never be lost, whatever process state ExecTasks sees when it checks a pid:
+	# Z = finished but not yet collected by bash, D = waiting for disk, S = sleeping, empty = no state available
+	for state in Z D S ""; do
+		PROCESS_STATE_CMD="echo $state"
+
+		(sleep 1; exit 3) &
+		pids="$!"
+		(sleep 1; exit 0) &
+		pids="$pids;$!"
+		ExecTasks "$pids" "${FUNCNAME[0]}" false 0 0 0 0 true .1 0
+		assertEquals "One of two tasks failed with process state [$state]" "1" $?
+
+		(sleep 1; exit 0) &
+		ExecTasks "$!" "${FUNCNAME[0]}" false 0 0 0 0 true .1 0
+		assertEquals "Task succeeded with process state [$state]" "0" $?
+	done
+}
+
 function test_ParallelExec () {
 	if [ "$OSYNC_MIN_VERSION" == "1" ]; then
 		echo "Skipping ParallelExec test because osync v1.1 ofunctions don't have this function."

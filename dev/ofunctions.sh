@@ -1070,49 +1070,47 @@ function ExecTasks {
 
 		for pid in "${pidsArray[@]}"; do
 			if [ $(IsInteger $pid) -eq 1 ]; then
-				if kill -0 $pid > /dev/null 2>&1; then
-					# Handle uninterruptible sleep state or zombies by omitting them from running process array (How to kill that is already dead ? :)
-					pidState="$(eval $PROCESS_STATE_CMD)"
-					if [ "$pidState" != "D" ] && [ "$pidState" != "Z" ]; then
-
-						# Check if pid has not run more than soft/hard perProcessTime
-						pidsTimeArray[$pid]=$((SECONDS - seconds_begin))
-						if [ ${pidsTimeArray[$pid]} -gt $softPerProcessTime ]; then
-							if [ "$softAlert" != true ] && [ $softPerProcessTime -ne 0 ] && [ $noTimeErrorLog != true ]; then
-								Logger "Max soft execution time [$softPerProcessTime] exceeded for pid [$pid]." "WARN"
-								if [ "${commandsArrayPid[$pid]}]" != "" ]; then
-									Logger "Command was [${commandsArrayPid[$pid]}]]." "WARN"
-								fi
-								softAlert=true
-								SendAlert true
+				# A zombie has already finished, but still answers to kill -0. Handle it like any other finished pid, so its exit code is never lost
+				# Do not omit processes in uninterruptible sleep state (D), since they are still running, probably waiting for disk
+				pidState="$(eval $PROCESS_STATE_CMD)"
+				if kill -0 $pid > /dev/null 2>&1 && [ "${pidState:0:1}" != "Z" ]; then
+					# Check if pid has not run more than soft/hard perProcessTime
+					pidsTimeArray[$pid]=$((SECONDS - seconds_begin))
+					if [ ${pidsTimeArray[$pid]} -gt $softPerProcessTime ]; then
+						if [ "$softAlert" != true ] && [ $softPerProcessTime -ne 0 ] && [ $noTimeErrorLog != true ]; then
+							Logger "Max soft execution time [$softPerProcessTime] exceeded for pid [$pid]." "WARN"
+							if [ "${commandsArrayPid[$pid]}]" != "" ]; then
+								Logger "Command was [${commandsArrayPid[$pid]}]]." "WARN"
 							fi
+							softAlert=true
+							SendAlert true
 						fi
-
-
-						if [ ${pidsTimeArray[$pid]} -gt $hardPerProcessTime ] && [ $hardPerProcessTime -ne 0 ]; then
-							if [ $noTimeErrorLog != true ] && [ $noErrorLogsAtAll != true ]; then
-								Logger "Max hard execution time [$hardPerProcessTime] exceeded for pid [$pid]. Stopping command execution." "ERROR"
-								if [ "${commandsArrayPid[$pid]}]" != "" ]; then
-									Logger "Command was [${commandsArrayPid[$pid]}]]." "WARN"
-								fi
-							fi
-							KillChilds $pid true
-							if [ $? -eq 0 ]; then
-								 Logger "Command with pid [$pid] stopped successfully." "NOTICE"
-							else
-								if [ $noErrorLogsAtAll != true ]; then
-								Logger "Could not stop command with pid [$pid]." "ERROR"
-								fi
-							fi
-							errorcount=$((errorcount+1))
-
-							if [ $noTimeErrorLog != true ]; then
-								SendAlert true
-							fi
-						fi
-
-						newPidsArray+=($pid)
 					fi
+
+
+					if [ ${pidsTimeArray[$pid]} -gt $hardPerProcessTime ] && [ $hardPerProcessTime -ne 0 ]; then
+						if [ $noTimeErrorLog != true ] && [ $noErrorLogsAtAll != true ]; then
+							Logger "Max hard execution time [$hardPerProcessTime] exceeded for pid [$pid]. Stopping command execution." "ERROR"
+							if [ "${commandsArrayPid[$pid]}]" != "" ]; then
+								Logger "Command was [${commandsArrayPid[$pid]}]]." "WARN"
+							fi
+						fi
+						KillChilds $pid true
+						if [ $? -eq 0 ]; then
+							 Logger "Command with pid [$pid] stopped successfully." "NOTICE"
+						else
+							if [ $noErrorLogsAtAll != true ]; then
+							Logger "Could not stop command with pid [$pid]." "ERROR"
+							fi
+						fi
+						errorcount=$((errorcount+1))
+
+						if [ $noTimeErrorLog != true ]; then
+							SendAlert true
+						fi
+					fi
+
+					newPidsArray+=($pid)
 				else
 					# pid is dead, get its exit code from wait command
 					wait $pid
