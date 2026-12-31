@@ -2612,12 +2612,15 @@ function FileMove () {
 	if [ -L "$source" ] || [ "$LOCAL_OS" != "MacOSX" ]; then
 		mv -f "$source" "$dest"
 		return $?
-	elif [ -w "$source" ]; then
+	elif [ -d "$source" ]; then
+		# Directories need recursive copy & delete (see #254 and #278)
+		# Like with mv, the source is moved into $dest if that is an existing directory. Never remove $dest here, since it may contain other files (eg earlier soft deletions)
+		cp -Rp "$source" "$dest" && rm -rf "$source"
+		return $?
+	else
 		[ -f "$dest" ] && rm -f "$dest"
 		cp -p "$source" "$dest" && rm -f "$source"
 		return $?
-	else
-		return -1
 	fi
 }
 #### FileMove SUBSET END ####

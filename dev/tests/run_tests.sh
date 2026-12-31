@@ -1614,6 +1614,46 @@ function test_TargetHelperExample () {
 	rm -f "$conf"
 }
 
+function test_FileMove () {
+	local os
+	local dir="$OSYNC_TESTS_DIR/move"
+
+	# FileMove copies and deletes on macOS, and must have the same results as mv
+	for os in "$LOCAL_OS" "MacOSX"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir -p "$dir/a dir/sub/empty" "$dir/deleted/other"
+		echo "content" | tee "$dir/a dir/file" "$dir/a dir/sub/file" "$dir/file" "$dir/readonly" "$dir/list" > /dev/null
+		echo "earlier" | tee "$dir/deleted/other/file" "$dir/existing list" > /dev/null
+		ln -s "file" "$dir/a dir/link"
+		ln -s "sub" "$dir/a dir/dirlink"
+		ln -s "a dir" "$dir/linktodir"
+		chmod 750 "$dir/a dir/sub"
+		chmod 444 "$dir/readonly"
+
+		for i in "a dir" "file" "readonly" "linktodir"; do
+			(LOCAL_OS="$os"; FileMove "$dir/$i" "$dir/deleted")
+			assertEquals "Move [$i] into a directory on [$os]" "0" $?
+			[ ! -e "$dir/$i" ] && [ ! -L "$dir/$i" ]
+			assertEquals "Source [$i] must be removed on [$os]" "0" $?
+		done
+		(LOCAL_OS="$os"; FileMove "$dir/list" "$dir/existing list")
+		assertEquals "Replace a file on [$os]" "0" $?
+		assertEquals "File must be replaced on [$os]" "content" "$(cat "$dir/existing list")"
+
+		assertEquals "Files that were already in the directory must be kept on [$os]" "earlier" "$(cat "$dir/deleted/other/file")"
+		[ -f "$dir/deleted/a dir/file" ] && [ -f "$dir/deleted/a dir/sub/file" ] && [ -d "$dir/deleted/a dir/sub/empty" ] && [ -f "$dir/deleted/file" ] && [ -f "$dir/deleted/readonly" ]
+		assertEquals "Everything must be moved on [$os]" "0" $?
+		[ -L "$dir/deleted/a dir/link" ] && [ -L "$dir/deleted/a dir/dirlink" ] && [ -L "$dir/deleted/linktodir" ]
+		assertEquals "Symlinks must not be replaced by the files they point to on [$os]" "0" $?
+		[ "$(ls -ld "$dir/deleted/a dir/sub" | cut -c1-10)" == "drwxr-x---" ]
+		assertEquals "Permissions must be kept on [$os]" "0" $?
+
+		(LOCAL_OS="$os"; FileMove "$dir/missing" "$dir/deleted" 2> /dev/null)
+		assertNotEquals "Moving a missing file must fail on [$os]" "0" $?
+	done
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 
