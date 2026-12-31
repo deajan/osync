@@ -24,7 +24,7 @@ SSH_PASSWORD_FILE=""
 ## use the KRB5 credential cache to access SSH or rsync
 #KRB5=true
 
-## When using ssh filter, you must specify a remote token matching the one setup in authorized_keys
+## When using ssh filter, you must specify a remote token matching the one setup in authorized_keys. Please use your own token instead of this example (letters and digits only)
 _REMOTE_TOKEN=SomeAlphaNumericToken9
 
 ## Create sync directories if they do not exist (true/false)
@@ -161,7 +161,8 @@ CONFLICT_BACKUP_DAYS=30
 ## If the same file exists on both replicas, newer version will be synced. However, if both files have the same timestamp but differ, CONFILCT_PREVALANCE sets winner replica.
 CONFLICT_PREVALANCE=initiator
 
-## On deletion propagation to the target replica, a backup of the deleted files can be kept. Deletions will be kept in .osync_workdir/deleted
+## On deletion propagation to the target replica, a backup of the deleted files can be kept. Deletions will be kept in .osync_workdir/deleted (enabled by default)
+## Deletions always win over modifications made on the other replica. With SOFT_DELETE=false, these modifications are lost.
 SOFT_DELETE=true
 ## Osync will clean deleted files after a given number of days. Setting this to 0 will disable cleaning and keep deleted files forever. Warning: This can be very space consuming.
 SOFT_DELETE_DAYS=30
