@@ -1412,6 +1412,31 @@ function EscapeDoubleQuotes {
 	echo "${value//\"/\\\"}"
 }
 
+# Escapes everything that has a special meaning between double quotes, for values used in commands that are run with eval
+# Usage cmd="ls \"$(EscapeForEval "$path")\""; eval "$cmd"
+function EscapeForEval {
+	local value="${1}"
+
+	printf '%s\n' "$value" | sed 's/[\\"$`]/\\&/g'
+}
+
+# Escapes single quotes, for values given to a remote shell between single quotes
+# Usage $SSH_CMD env var="'$(EscapeSingleQuotes "$value")'"
+# When such a command is run with eval, use '$(EscapeForEval "$(EscapeSingleQuotes "$value")")'
+function EscapeSingleQuotes {
+	local value="${1}"
+
+	printf '%s\n' "$value" | sed "s/'/'\\\\''/g"
+}
+
+# Escapes a plain string so it can be used as basic regular expression between ';' delimiters
+# Usage sed "s;^$(EscapeRegex "$path");;"
+function EscapeRegex {
+	local value="${1}"
+
+	printf '%s\n' "$value" | sed 's/[[\\.*^$;]/\\&/g'
+}
+
 # Usage [ $(IsNumeric $var) -eq 1 ]
 function IsNumeric {
 	local value="${1}"
@@ -2068,6 +2093,8 @@ function RsyncPatternsAdd {
 			# Cut everything before the first occurence of $PATH_SEPARATOR_CHAR
 			rest="${rest#*$PATH_SEPARATOR_CHAR}"
 		fi
+		# Patterns are run through eval later. Escape $, backticks and double quotes, unless the user already did
+		str="$(printf '%s\n' "$str" | sed -E -e ':a' -e 's/(^|[^\\])((\\\\)*)([$`"])/\1\2\\\4/' -e 'ta')"
 			if [ "$RSYNC_PATTERNS" == "" ]; then
 			RSYNC_PATTERNS="--$patternType=\"$str\""
 		else
@@ -2088,7 +2115,7 @@ function RsyncPatternsFromAdd {
 	fi
 
 	if [ -e "$patternFrom" ]; then
-		RSYNC_PATTERNS="$RSYNC_PATTERNS --$patternType-from=\"$patternFrom\""
+		RSYNC_PATTERNS="$RSYNC_PATTERNS --$patternType-from=\"$(EscapeForEval "$patternFrom")\""
 		RSYNC_PATTERNS_FILES+=("$patternFrom")
 	fi
 }

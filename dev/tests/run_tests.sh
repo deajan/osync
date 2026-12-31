@@ -1456,6 +1456,164 @@ function test_SshFilter () {
 	assertEquals "Missing token must be logged once" "1" "$(grep -c "No token configured" "$fakeHome/.ssh/ssh_filter.log")"
 }
 
+function test_SpecialCharactersInPaths () {
+	local names
+	local name
+	local baseDir="$OSYNC_TESTS_DIR/special"
+	local initiator
+	local target
+	local targets
+	local arguments
+	local options
+	local pid
+	local count
+
+	# Replica and state paths must be used as they are. 'a/Ia' and 'a/Ta' exist so using a truncated path is noticed instead of failing
+	names=('a$b' 'a`id`$(id)${b}' "a \"q\" it's" 'a\b\$c' 'a  [1]*?;#&!(')
+
+	for name in "${names[@]}"; do
+		initiator="$baseDir/$name/I$name"
+		target="$baseDir/$name/T$name"
+		targets=("$target")
+		if [ "${osyncParameters[$__quickRemote]}" != "" ]; then
+			targets+=("ssh://localhost:$SSH_PORT/$target")
+		fi
+
+		for i in "${targets[@]}"; do
+			# Default state directories, then custom ones with conflict detection
+			for options in default custom; do
+				cd "$OSYNC_DIR"
+				PrepareLocalDirs
+				mkdir -p "$initiator/dir" "$target" "$baseDir/a/Ia" "$baseDir/a/Ta"
+				echo "wrong" > "$baseDir/a/Ia/wrongInitiator"
+				echo "wrong" > "$baseDir/a/Ta/wrongTarget"
+				echo "content" | tee "$initiator/dir/fromInitiator" "$initiator/kept" > "$target/fromTarget"
+
+				arguments=(--initiator="$initiator" --target="$i" --rsakey="${homedir}/.ssh/${PRIVKEY_NAME}" --remote-token=SomeAlphaNumericToken9 --instance-id=special --non-interactive)
+				if [ $options == custom ]; then
+					mkdir -p "$baseDir/$name/state I$name" "$baseDir/$name/state T$name"
+					arguments+=(--initiator-state-dir="$baseDir/$name/state I$name" --target-state-dir="$baseDir/$name/state T$name" --log-conflicts)
+				fi
+
+				PRESERVE_ACL=true PRESERVE_XATTR=false REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE "${arguments[@]}"
+				assertEquals "First run with $options state directories for target [$i]." "0" $?
+				[ -f "$target/dir/fromInitiator" ] && [ -f "$initiator/fromTarget" ]
+				assertEquals "Files must be synchronized for target [$i]" "0" $?
+
+				rm -rf "$initiator/dir" "$target/fromTarget"
+				PRESERVE_ACL=true PRESERVE_XATTR=false REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE "${arguments[@]}"
+				assertEquals "Deletion run with $options state directories for target [$i]." "0" $?
+				[ ! -e "$target/dir" ] && [ ! -e "$initiator/fromTarget" ]
+				assertEquals "Files must be deleted for target [$i]" "0" $?
+				[ -f "$target/$OSYNC_DELETE_DIR/dir/fromInitiator" ] && [ -f "$initiator/$OSYNC_DELETE_DIR/fromTarget" ]
+				assertEquals "Files must be in soft deletion dir for target [$i]" "0" $?
+				[ -f "$initiator/kept" ] && [ -f "$target/kept" ]
+				assertEquals "Other files must be kept for target [$i]" "0" $?
+
+				# Nothing may be read from or written to other directories
+				assertEquals "Other directories must not be changed for target [$i]" "2" "$(find "$baseDir/a/Ia" "$baseDir/a/Ta" -type f | wc -l | tr -d ' ')"
+				[ "$(find "$initiator" "$target" -name "wrong*" | wc -l | tr -d ' ')" -eq 0 ]
+				assertEquals "Other directories must not be synchronized for target [$i]" "0" $?
+			done
+		done
+	done
+
+	# Daemon mode must watch the right directory
+	if ! type inotifywait > /dev/null 2>&1; then
+		return 0
+	fi
+	cd "$OSYNC_DIR"
+	PrepareLocalDirs
+	initiator="$baseDir/a\$b"
+	mkdir -p "$initiator" "$baseDir/a"
+	REMOTE_HOST_PING=$RHOST_PING MIN_WAIT=1 $OSYNC_EXECUTABLE --initiator="$initiator" --target="$TARGET_DIR" --instance-id=special --non-interactive --on-changes &
+	pid=$!
+	count=0
+	while [ ! -d "$TARGET_DIR/$OSYNC_WORKDIR" ] && [ $count -lt 30 ]; do
+		sleep 1
+		count=$((count+1))
+	done
+	# Let the first sync finish before changing something
+	sleep 5
+	echo "content" > "$initiator/new"
+	count=0
+	while [ ! -f "$TARGET_DIR/new" ] && [ $count -lt 30 ]; do
+		sleep 1
+		count=$((count+1))
+	done
+	kill $pid
+	wait $pid 2> /dev/null
+	[ -f "$TARGET_DIR/new" ]
+	assertEquals "Daemon must notice changes in [$initiator]" "0" $?
+}
+
+function test_SpecialCharactersInExclusions () {
+	local conf="$CONF_DIR/tmp.exclusions.conf"
+	local pattern
+	local file
+
+	# Patterns may contain dollar signs, whether they are escaped or not
+	for pattern in '$RECYCLE.BIN;b`id`;*.$$$;c"d;*.php' '\$RECYCLE.BIN;b\`id\`;*.\$\$\$;c\"d;*.php'; do
+		grep -v "^RSYNC_EXCLUDE_PATTERN=" "$CONF_DIR/$LOCAL_CONF" > "$conf"
+		echo "RSYNC_EXCLUDE_PATTERN='$pattern'" >> "$conf"
+
+		for i in "${osyncParameters[$__quickLocal]}" "${osyncParameters[$__quickRemote]}" "$conf --non-interactive"; do
+			if [ "$i" == "" ]; then
+				continue
+			fi
+			cd "$OSYNC_DIR"
+			PrepareLocalDirs
+			mkdir "$INITIATOR_DIR/\$RECYCLE.BIN"
+			for file in '$RECYCLE.BIN/file' 'b`id`' 'temp.$$$' 'c"d' 'file.php' '.BIN' 'temp' 'b' 'kept'; do
+				echo "content" > "$INITIATOR_DIR/$file"
+			done
+
+			RSYNC_EXCLUDE_PATTERN="$pattern" REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+			assertEquals "Run with exclusions [$pattern] and parameters [$i]." "0" $?
+			for file in '$RECYCLE.BIN' 'b`id`' 'temp.$$$' 'c"d' 'file.php'; do
+				[ ! -e "$TARGET_DIR/$file" ]
+				assertEquals "File [$file] must be excluded by [$pattern]" "0" $?
+			done
+			for file in '.BIN' 'temp' 'b' 'kept'; do
+				[ -f "$TARGET_DIR/$file" ]
+				assertEquals "File [$file] must be synchronized with exclusions [$pattern]" "0" $?
+			done
+		done
+	done
+	rm -f "$conf"
+}
+
+function test_TargetHelperExample () {
+	local conf="$CONF_DIR/tmp.target-helper.conf"
+	local pid
+	local count=0
+
+	if ! type inotifywait > /dev/null 2>&1; then
+		echo "Skipping target helper test without inotifywait."
+		return 0
+	fi
+
+	# The example config file must contain everything that is needed to start
+	cd "$OSYNC_DIR"
+	PrepareLocalDirs
+	cp "$OSYNC_DIR/target-helper.conf.example" "$conf"
+	SetConfFileValue "$conf" "INITIATOR_SYNC_DIR" "\"$INITIATOR_DIR\""
+	SetConfFileValue "$conf" "TARGET_SYNC_DIR" "\"$TARGET_DIR\""
+
+	$OSYNC_EXECUTABLE "$conf" --on-changes-target &
+	pid=$!
+	while [ ! -f "$INITIATOR_DIR/.osync-update.push" ] && [ $count -lt 15 ]; do
+		sleep 1
+		count=$((count+1))
+	done
+	kill $pid 2> /dev/null
+	wait $pid 2> /dev/null
+
+	[ -f "$INITIATOR_DIR/.osync-update.push" ]
+	assertEquals "Target helper must notify initiator" "0" $?
+	rm -f "$conf"
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 

@@ -54,6 +54,8 @@ RSYNC_PATTERN_FIRST=include
 RSYNC_INCLUDE_PATTERN=""
 RSYNC_EXCLUDE_PATTERN=""
 #RSYNC_EXCLUDE_PATTERN="tmp;archives"
+## Use single quotes for names containing a dollar sign, or they will be altered when reading this file
+#RSYNC_EXCLUDE_PATTERN='tmp;$RECYCLE.BIN'
 
 ## Files that contains lists of files / directories to include / exclude from sync on both sides. Leave this empty if you don't want to use an exclusion file.
 ## This file has to be in the same directory as the config file
