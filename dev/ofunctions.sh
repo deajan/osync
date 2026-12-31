@@ -1743,9 +1743,9 @@ function GetOs {
 	# Get linux versions
 	if [ -f "$osInfo" ]; then
 		localOsName=$(grep "^NAME=" "$osInfo")
-		localOsName="${localOsName##*=}"
+		localOsName="${localOsName#*=}"
 		localOsVer=$(grep "^VERSION=" "$osInfo")
-		localOsVer="${localOsVer##*=}"
+		localOsVer="${localOsVer#*=}"
 	elif [ "$localOsVar" == "BusyBox" ]; then
 		localOsVer="$(ls --help 2>&1 | head -1 | cut -f2 -d' ')"
 		localOsName="BusyBox"
@@ -2507,7 +2507,7 @@ function GetConfFileValue () {
 
 	value=$(grep "^$name=" "$file")
 	if [ $? -eq 0 ]; then
-		value="${value##*=}"
+		value="${value#*=}"
 		echo "$value"
 	else
 		if [ $noError == true ]; then

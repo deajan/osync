@@ -1255,6 +1255,207 @@ function test_UnsafeFileNames () {
 	done
 }
 
+function test_NewFilesInDeletedDirs () {
+	local pair
+	local from
+	local to
+	local dir
+	local file
+	local softDelete
+
+	# Files created in a directory which gets deleted on the other replica must be kept, the ones already synchronized must be deleted
+	for i in "${osyncParameters[@]}"; do
+		for softDelete in true false; do
+			for pair in "$INITIATOR_DIR $TARGET_DIR" "$TARGET_DIR $INITIATOR_DIR"; do
+				read -r from to <<< "$pair"
+				cd "$OSYNC_DIR"
+				PrepareLocalDirs
+				# a-b and "a b" are sorted between a and a/...
+				for file in "a/old" "a/sub/old" "a/gone/old" "a/x[1]/old" "a-b/old" "a b/old" "ab/old" "keep"; do
+					mkdir -p "$(dirname "$INITIATOR_DIR/$file")"
+					echo "content of $file" > "$INITIATOR_DIR/$file"
+				done
+
+				SOFT_DELETE=$softDelete REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+				assertEquals "First run with SOFT_DELETE=$softDelete and parameters [$i]." "0" $?
+
+				rm -rf "$from/a" "$from/a-b" "$from/a b"
+				mkdir -p "$to/a/newdir/deep" "$to/a/emptydir"
+				for file in "a/new" "a/sub/new" "a/x[1]/new" "a/newdir/deep/new"; do
+					echo "new" > "$to/$file"
+				done
+
+				SOFT_DELETE=$softDelete REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+				assertEquals "Deletion run with SOFT_DELETE=$softDelete and parameters [$i]." "0" $?
+				SOFT_DELETE=$softDelete REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+				assertEquals "Third run with SOFT_DELETE=$softDelete and parameters [$i]." "0" $?
+
+				for dir in "$INITIATOR_DIR" "$TARGET_DIR"; do
+					for file in "a/new" "a/sub/new" "a/x[1]/new" "a/newdir/deep/new" "ab/old" "keep"; do
+						[ -f "$dir/$file" ]
+						assertEquals "File [$dir/$file] must exist" "0" $?
+					done
+					[ -d "$dir/a/emptydir" ]
+					assertEquals "Directory [$dir/a/emptydir] must exist" "0" $?
+					for file in "a/old" "a/sub/old" "a/gone" "a/x[1]/old" "a-b" "a b"; do
+						[ ! -e "$dir/$file" ]
+						assertEquals "File [$dir/$file] must be deleted" "0" $?
+					done
+				done
+
+				if [ $softDelete == true ]; then
+					for file in "a/old" "a/sub/old" "a/gone/old" "a/x[1]/old" "a-b/old" "a b/old"; do
+						assertEquals "File [$file] must be kept in soft deletion dir" "content of $file" "$(cat "$to/$OSYNC_DELETE_DIR/$file")"
+					done
+				fi
+			done
+		done
+
+		# Backups must be complete when directories with similar names get deleted
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir -p "$INITIATOR_DIR/a/sub" "$INITIATOR_DIR/a-b"
+		echo "content" | tee "$INITIATOR_DIR/a/f" "$INITIATOR_DIR/a/sub/f" "$INITIATOR_DIR/a-b/f" > /dev/null
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run with parameters [$i]." "0" $?
+		rm -rf "$INITIATOR_DIR/a" "$INITIATOR_DIR/a-b"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Deletion run with parameters [$i]." "0" $?
+		[ ! -e "$TARGET_DIR/a" ] && [ ! -e "$TARGET_DIR/a-b" ]
+		assertEquals "Directories must be deleted" "0" $?
+		[ -f "$TARGET_DIR/$OSYNC_DELETE_DIR/a/f" ] && [ -f "$TARGET_DIR/$OSYNC_DELETE_DIR/a/sub/f" ] && [ -f "$TARGET_DIR/$OSYNC_DELETE_DIR/a-b/f" ]
+		assertEquals "All deleted files must be kept in soft deletion dir" "0" $?
+	done
+}
+
+function test_SoftDeleteDefault () {
+	local conf="$CONF_DIR/tmp.softdelete.conf"
+
+	# SOFT_DELETE must be enabled when it is not configured
+	grep -v "^SOFT_DELETE=" "$CONF_DIR/$LOCAL_CONF" > "$conf"
+
+	for i in "${osyncParameters[$__quickLocal]}" "$conf --non-interactive"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		echo "content" > "$INITIATOR_DIR/file"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "First run without SOFT_DELETE with parameters [$i]." "0" $?
+		rm -f "$INITIATOR_DIR/file"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE $i
+		assertEquals "Deletion run without SOFT_DELETE with parameters [$i]." "0" $?
+		[ ! -e "$TARGET_DIR/file" ] && [ -f "$TARGET_DIR/$OSYNC_DELETE_DIR/file" ]
+		assertEquals "Deleted file must be in soft deletion dir" "0" $?
+	done
+	rm -f "$conf"
+}
+
+function test_EqualSignInArguments () {
+	local initiator="$OSYNC_TESTS_DIR/first=dir/a=I"
+	local target="$OSYNC_TESTS_DIR/second=dir/a=T"
+	local targets=("$target")
+
+	if [ "${osyncParameters[$__quickRemote]}" != "" ]; then
+		targets+=("ssh://localhost:$SSH_PORT/$target")
+	fi
+
+	for i in "${targets[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir -p "$initiator" "$target"
+		echo "content" > "$initiator/fromInitiator"
+		echo "content" > "$target/fromTarget"
+
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE --initiator="$initiator" --target="$i" --rsakey="${homedir}/.ssh/${PRIVKEY_NAME}" --remote-token=SomeAlphaNumericToken9 --instance-id="id=1" --non-interactive
+		assertEquals "Run with equal signs in arguments for target [$i]." "0" $?
+		[ -f "$target/fromInitiator" ] && [ -f "$initiator/fromTarget" ]
+		assertEquals "Files must be synchronized" "0" $?
+
+		rm -f "$initiator/fromInitiator"
+		REMOTE_HOST_PING=$RHOST_PING $OSYNC_EXECUTABLE --initiator="$initiator" --target="$i" --rsakey="${homedir}/.ssh/${PRIVKEY_NAME}" --remote-token=SomeAlphaNumericToken9 --instance-id="id=1" --non-interactive
+		assertEquals "Deletion run with equal signs in arguments for target [$i]." "0" $?
+		[ ! -e "$target/fromInitiator" ] && [ -f "$initiator/fromTarget" ]
+		assertEquals "File must be deleted" "0" $?
+		[ -f "$initiator/$OSYNC_STATE_DIR/initiator-tree-after-id=1" ]
+		assertEquals "State files must contain the whole instance id" "0" $?
+	done
+}
+
+function test_DaemonArguments () {
+	local initiator="$OSYNC_TESTS_DIR/initiator dir"
+	local target="$OSYNC_TESTS_DIR/target dir"
+	local execDir="$OSYNC_TESTS_DIR/exec dir"
+	local targets=("$target")
+	local arguments
+	local pid
+	local count
+
+	if ! type inotifywait > /dev/null 2>&1; then
+		echo "Skipping daemon arguments test without inotifywait."
+		return 0
+	fi
+
+	if [ "${osyncParameters[$__quickRemote]}" != "" ]; then
+		targets+=("ssh://localhost:$SSH_PORT/$target")
+	fi
+
+	# Runs launched by daemon mode must use the same arguments, including state directories and token
+	for i in "${targets[@]}"; do
+		cd "$OSYNC_DIR"
+		PrepareLocalDirs
+		mkdir -p "$initiator" "$target" "$execDir" "$OSYNC_TESTS_DIR/initiator state" "$OSYNC_TESTS_DIR/target state"
+		cp "$OSYNC_EXECUTABLE" "$execDir/osync.sh"
+		echo "content" > "$initiator/deleted"
+		echo "content" > "$initiator/kept"
+
+		arguments=(--initiator="$initiator" --target="$i" --rsakey="${homedir}/.ssh/${PRIVKEY_NAME}" --remote-token=SomeAlphaNumericToken9 --instance-id=daemonargs --initiator-state-dir="$OSYNC_TESTS_DIR/initiator state" --target-state-dir="$OSYNC_TESTS_DIR/target state" --non-interactive)
+
+		REMOTE_HOST_PING=$RHOST_PING "$execDir/osync.sh" "${arguments[@]}"
+		assertEquals "First run for target [$i]." "0" $?
+
+		rm -f "$initiator/deleted"
+		echo "content" > "$initiator/new"
+
+		REMOTE_HOST_PING=$RHOST_PING MIN_WAIT=1 "$execDir/osync.sh" "${arguments[@]}" --on-changes &
+		pid=$!
+		count=0
+		while ([ ! -f "$target/new" ] || [ -e "$target/deleted" ]) && [ $count -lt 60 ]; do
+			sleep 1
+			count=$((count+1))
+		done
+		kill $pid
+		wait $pid 2> /dev/null
+
+		[ -f "$target/new" ]
+		assertEquals "Daemon must synchronize new files for target [$i]" "0" $?
+		[ ! -e "$target/deleted" ] && [ ! -e "$initiator/deleted" ]
+		assertEquals "Daemon must know about deletions since last normal run for target [$i]" "0" $?
+		[ ! -e "$initiator/$OSYNC_STATE_DIR/initiator-tree-after-daemonargs" ]
+		assertEquals "Daemon must not use default state directory for target [$i]" "0" $?
+	done
+}
+
+function test_SshFilter () {
+	local filter="$OSYNC_DIR/ssh_filter.sh"
+	local fakeHome="$OSYNC_TESTS_DIR/home"
+
+	cd "$OSYNC_DIR"
+	PrepareLocalDirs
+	mkdir -p "$fakeHome/.ssh"
+
+	assertEquals "Right token must be accepted" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="env _REMOTE_TOKEN=Token9 echo RUN" bash "$filter" Token9)"
+	assertNotEquals "Longer token must be refused" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="env _REMOTE_TOKEN=Token99 echo RUN" bash "$filter" Token9)"
+	assertNotEquals "Wrong token must be refused" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="env _REMOTE_TOKEN=Other echo RUN" bash "$filter" Token9)"
+	assertNotEquals "Command without token must be refused" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="echo RUN" bash "$filter" Token9)"
+	grep "No token configured" "$fakeHome/.ssh/ssh_filter.log" > /dev/null
+	assertNotEquals "Configured token must not log a warning" "0" $?
+
+	# Without configured token, any token is accepted but this gets logged once
+	assertEquals "Any token must be accepted when none is configured" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="env _REMOTE_TOKEN=Token9 echo RUN" bash "$filter")"
+	assertEquals "Any token must be accepted when none is configured" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="env _REMOTE_TOKEN=Other echo RUN" bash "$filter")"
+	assertNotEquals "Command without token must be refused when none is configured" "RUN" "$(HOME="$fakeHome" SSH_ORIGINAL_COMMAND="echo RUN" bash "$filter")"
+	assertEquals "Missing token must be logged once" "1" "$(grep -c "No token configured" "$fakeHome/.ssh/ssh_filter.log")"
+}
+
 function test_softdeletion_cleanup () {
 	#declare -A files
 
@@ -1649,6 +1850,9 @@ function test_ConflictDetetion () {
 		# Initializing treeList
 		REMOTE_HOST_PING=$RHOST_PING _PARANOIA_DEBUG=no $OSYNC_EXECUTABLE $i --initialize
 		assertEquals "Initialization run with parameters [$i]." "0" $?
+
+		# Conflict detection compares timestamps in seconds
+		sleep 1.1
 
 		# Now modifying files on both sides
 

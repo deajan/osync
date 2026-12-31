@@ -1134,6 +1134,61 @@ ENDSSH
 	return 0
 }
 
+# Deletion lists contain deleted directories without their contents. When files were added meanwhile to such a directory on the other replica,
+# only delete the files and directories that already existed after last run, so the new ones are kept and synchronized
+# Also removes files whose parent directory is in the list, even if they are not next to each other (eg 'a', 'a-b', 'a/file'),
+# since soft deleting them one after another would overwrite the backups made before
+function _KeepNewFilesInDeletedDirs {
+	local replicaType="${1}" # replica type the deletion list belongs to: initiator, target
+
+	__CheckArguments 1 $# "$@"	#__WITH_PARANOIA_DEBUG
+
+	local otherReplica
+	local deletedList="${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
+	local previousTree
+	local currentTree
+	local newList="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$replicaType.$SCRIPT_PID.$TSTAMP"
+
+	if [ ! -s "$deletedList" ]; then
+		return 0
+	fi
+
+	if [ "$replicaType" == "${INITIATOR[$__type]}" ]; then
+		otherReplica="${TARGET[$__type]}"
+	else
+		otherReplica="${INITIATOR[$__type]}"
+	fi
+
+	previousTree="${INITIATOR[$__stateDirAbsolute]}/$otherReplica${INITIATOR[$__treeAfterFileNoSuffix]}"
+	currentTree="${INITIATOR[$__stateDirAbsolute]}/$otherReplica${INITIATOR[$__treeCurrentFile]}"
+	if [ ! -f "$previousTree" ] || [ ! -f "$currentTree" ]; then
+		# There is no way to know which files are new
+		previousTree="/dev/null"
+		currentTree="/dev/null"
+	fi
+
+	# Steps: 1 = deletion list, 2 = tree of the other replica after last run, 3 & 4 = current tree of the other replica
+	LC_ALL=C awk '
+		function parent(path) { return match(path, /\/[^\/]*$/) ? substr(path, 1, RSTART - 1) : "" }
+		function deletedParent(path,   dir, found) {
+			found = ""
+			for (dir = parent(path); dir != ""; dir = parent(dir)) if (dir in deleted) found = dir
+			return found
+		}
+		step == 1 { deleted[$0] = 1; next }
+		step == 2 { previous[$0] = 1; next }
+		step == 3 {
+			if (!($0 in previous) && (top = deletedParent($0)) != "") {
+				for (dir = parent($0); dir != top; dir = parent(dir)) keep[dir] = 1
+				keep[top] = 1
+			}
+			next
+		}
+		($0 in previous) && !($0 in keep) && (parent($0) in keep) { print }
+		END { for (path in deleted) if (!(path in keep) && deletedParent(path) == "") print path }
+	' step=1 "$deletedList" step=2 "$previousTree" step=3 "$currentTree" step=4 "$currentTree" > "$newList" 2>> "$LOG_FILE" && cat "$newList" > "$deletedList"
+}
+
 # deleteList(replicaType): Creates a list of files vanished from last run on replica $1 (initiator/target)
 function deleteList {
 	local replicaType="${1}" # replica type: initiator, target
@@ -1214,6 +1269,12 @@ function deleteList {
 		fi
 	else
 		touch "${INITIATOR[$__stateDirAbsolute]}/$replicaType${INITIATOR[$__deletedListFile]}"
+	fi
+
+	_KeepNewFilesInDeletedDirs "$replicaType"
+	if [ $? -ne 0 ]; then
+		Logger "Cannot check $replicaType deletion list for new files." "CRITICAL"
+		return 1
 	fi
 
 	# Make sure deletion list is sorted and does not contain duplicates from failedDeletedListFile
@@ -3290,11 +3351,7 @@ function SyncOnChanges {
 			exit 1
 		fi
 		watchDirectory="$INITIATOR_SYNC_DIR"
-		if [ "$ConfigFile" != "" ]; then
-			osyncSubcmd='bash '$osync_cmd' "'$ConfigFile'" '$opts
-		else
-			osyncSubcmd='bash '$osync_cmd' '$opts
-		fi
+		osyncSubcmd=(bash "$osync_cmd" "${opts[@]}")
 		Logger "#### Running $PROGRAM in initiator file monitor mode." "NOTICE"
 	else
 		if [ ! -d "$TARGET_SYNC_DIR" ]; then
@@ -3307,8 +3364,8 @@ function SyncOnChanges {
 
 	while true; do
 		if [ $isTargetHelper == false ]; then
-			Logger "Daemon cmd: [$osyncSubcmd]" "DEBUG"
-			eval "$osyncSubcmd"
+			Logger "Daemon cmd: [${osyncSubcmd[*]/#--remote-token=*/--remote-token=(o_0)}]" "DEBUG"
+			"${osyncSubcmd[@]}"
 			retval=$?
 			if [ $retval -ne 0 ] && [ $retval != 2 ]; then
 				Logger "$PROGRAM child exited with error." "ERROR" $retval
@@ -3383,7 +3440,7 @@ FORCE_UNLOCK=false
 LOG_CONFLICTS=false
 ALERT_CONFLICTS=false
 no_maxtime=false
-opts=""
+opts=()
 ERROR_ALERT=false
 WARN_ALERT=false
 # Number of CTRL+C needed to stop script
@@ -3411,6 +3468,8 @@ TARGET_DELETES_COUNT=0
 function GetCommandlineArguments {
 	local isFirstArgument=true
 
+	opts=()
+
 	if [ $# -eq 0 ]
 	then
 		Usage
@@ -3420,72 +3479,56 @@ function GetCommandlineArguments {
 		case "$i" in
 			--dry)
 			_DRYRUN=true
-			opts=$opts" --dry"
 			;;
 			--krb5)
 			KRB5=true
-			opts=$opts" --krb5"
 			;;
 	    --silent)
 			_LOGGER_SILENT=true
-			opts=$opts" --silent"
 			;;
 			--verbose)
 			_LOGGER_VERBOSE=true
-			opts=$opts" --verbose"
 			;;
 			--stats)
 			STATS=true
-			opts=$opts" --stats"
 			;;
 			--partial)
 			PARTIAL=true
-			opts=$opts" --partial"
 			;;
 			--force-unlock)
 			FORCE_UNLOCK=true
-			opts=$opts" --force-unlock"
 			;;
 			--no-maxtime)
 			no_maxtime=true
-			opts=$opts" --no-maxtime"
 			;;
 			--help|-h|--version|-v)
 			Usage
 			;;
 			--initiator=*)
 			_QUICK_SYNC=$((_QUICK_SYNC + 1))
-			INITIATOR_SYNC_DIR="${i##*=}"
-			opts=$opts" --initiator=\"$INITIATOR_SYNC_DIR\""
+			INITIATOR_SYNC_DIR="${i#*=}"
 			;;
 			--target=*)
 			_QUICK_SYNC=$((_QUICK_SYNC + 1))
-			TARGET_SYNC_DIR="${i##*=}"
-			opts=$opts" --target=\"$TARGET_SYNC_DIR\""
+			TARGET_SYNC_DIR="${i#*=}"
 			;;
 			--rsakey=*)
-			SSH_RSA_PRIVATE_KEY="${i##*=}"
-			opts=$opts" --rsakey=\"$SSH_RSA_PRIVATE_KEY\""
+			SSH_RSA_PRIVATE_KEY="${i#*=}"
 			;;
 			--password-file=*)
-			SSH_PASSWORD_FILE="${i##*=}"
-			opts=$opts" --password-file=\"$SSH_PASSWORD_FILE\""
+			SSH_PASSWORD_FILE="${i#*=}"
 			;;
 			--ssh-controlmaster)
 			SSH_CONTROLMASTER=true
-			opts=$opts" --ssh-controlmaster"
 			;;
 			--instance-id=*)
-			INSTANCE_ID="${i##*=}"
-			opts=$opts" --instance-id=\"$INSTANCE_ID\""
+			INSTANCE_ID="${i#*=}"
 			;;
 			--skip-deletion=*)
-			opts=$opts" --skip-deletion=\"${i##*=}\""
-			SKIP_DELETION="${i##*=}"
+			SKIP_DELETION="${i#*=}"
 			;;
 			--sync-type=*)
-			opts=$opts" --sync-type=\"${i##*=}\""
-			SYNC_TYPE="${i##*=}"
+			SYNC_TYPE="${i#*=}"
 			;;
 			--on-changes)
 			_SYNC_ON_CHANGES="initiator"
@@ -3498,52 +3541,44 @@ function GetCommandlineArguments {
 			_LOGGER_PREFIX="date"
 			;;
 			--no-resume)
-			opts=$opts" --no-resume"
 			RESUME_TRY=0
 			;;
 			--no-locks)
 			_NOLOCKS=true
 			;;
 			--errors-only)
-			opts=$opts" --errors-only"
 			_LOGGER_ERR_ONLY=true
 			;;
 			--non-interactive)
-			opts=$opts" --non-interactive"
 			_OFUNCTIONS_SHOW_SPINNER=false
 			;;
 			--summary)
-			opts=$opts" --summary"
 			_SUMMARY=true
 			;;
 			--log-conflicts)
 			LOG_CONFLICTS=true
-			opts=$opts" --log-conflicts"
 			;;
 			--alert-conflicts)
 			ALERT_CONFLICTS=true
 			LOG_CONFLICTS=true
-			opts=$opts" --alert-conflicts"
 			;;
 			--initialize)
 			INITIALIZE=true
-			opts=$opts" --initialize"
 			;;
 			--no-prefix)
-			opts=$opts" --no-prefix"
 			_LOGGER_PREFIX=""
 			;;
 			--destination-mails=*)
-			DESTINATION_MAILS="${i##*=}"
+			DESTINATION_MAILS="${i#*=}"
 			;;
 			--initiator-state-dir=*)
-			INITIATOR_CUSTOM_STATE_DIR="${i##*=}"
+			INITIATOR_CUSTOM_STATE_DIR="${i#*=}"
 			;;
 			--target-state-dir=*)
-			TARGET_CUSTOM_STATE_DIR="${i##*=}"
+			TARGET_CUSTOM_STATE_DIR="${i#*=}"
 			;;
 			--remote-token=*)
-			_REMOTE_TOKEN="${i##*=}"
+			_REMOTE_TOKEN="${i#*=}"
 			;;
 			*)
 			if [ $isFirstArgument == false ]; then
@@ -3553,10 +3588,12 @@ function GetCommandlineArguments {
 			;;
 		esac
 		isFirstArgument=false
-	done
 
-	# Remove leading space if there is one
-	opts="${opts# *}"
+		# Daemon mode launches osync with the same arguments (including the config file)
+		if [[ "$i" != "--on-changes"* ]]; then
+			opts+=("$i")
+		fi
+	done
 
 	# Fix when reloading GetCommandlineArguments
 	if [ $_QUICK_SYNC -gt 2 ]; then
@@ -3653,6 +3690,11 @@ fi
 if [ "$IS_STABLE" != true ]; then
 	Logger "This is an unstable dev build [$PROGRAM_BUILD]. Please use with caution." "WARN"
 	fi
+
+# Always keep deleted files unless told otherwise
+if [ "$SOFT_DELETE" == "" ]; then
+	SOFT_DELETE=true
+fi
 
 # v2 config syntax compatibility
 UpdateBooleans
