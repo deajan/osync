@@ -560,18 +560,18 @@ for i in "$@"
 do
 	case $i in
 		--master=*)
-		MASTER_SYNC_DIR=${i##*=}
+		MASTER_SYNC_DIR=${i#*=}
 		_QUICK_SYNC=$((_QUICK_SYNC + 1))
 		;;
 		--slave=*)
-		SLAVE_SYNC_DIR=${i##*=}
+		SLAVE_SYNC_DIR=${i#*=}
 		_QUICK_SYNC=$((_QUICK_SYNC + 1))
 		;;
 		--rsakey=*)
-		SSH_RSA_PRIVATE_KEY=${i##*=}
+		SSH_RSA_PRIVATE_KEY=${i#*=}
 		;;
 		--sync-id=*)
-		SYNC_ID=${i##*=}
+		SYNC_ID=${i#*=}
 		;;
 	esac
 done

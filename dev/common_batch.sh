@@ -135,13 +135,13 @@ for i in "$@"
 do
 	case $i in
 		--path=*)
-		CONF_FILE_PATH=${i##*=}
+		CONF_FILE_PATH=${i#*=}
 		;;
 		--max-runs=*)
-		MAX_RUNS=${i##*=}
+		MAX_RUNS=${i#*=}
 		;;
 		--max-exec-time=*)
-		MAX_EXECUTION_TIME=${i##*=}
+		MAX_EXECUTION_TIME=${i#*=}
 		;;
 		--help|-h|-?)
 		Usage

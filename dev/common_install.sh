@@ -367,7 +367,7 @@ function GetCommandlineArguments {
         for i in "$@"; do
                 case $i in
 			--prefix=*)
-                        FAKEROOT="${i##*=}"
+                        FAKEROOT="${i#*=}"
                         ;;
 			--silent)
 			_LOGGER_SILENT=true

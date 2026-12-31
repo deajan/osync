@@ -25,7 +25,7 @@ outputFileName="$0"
 for i in "${@}"; do
         case "$i" in
                 --program=*)
-                bootstrapProgram="${i##*=}"
+                bootstrapProgram="${i#*=}"
 		;;
 		*)
 		opts+=("$i")
